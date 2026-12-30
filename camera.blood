@@ -1,0 +1,880 @@
+namespace groundzero
+
+const FALL: f32 = -6.5
+const CUT: f32 = -1.5
+
+/// Length of each weapon in metres, for the close-up.
+pub fn weapon_len(i: i32) -> f32 {
+    match i { 0 => 0.8, 1 => 1.1, 2 => 3.0, 3 => 3.3, 4 => 1.8, 5 => 3.7, 6 => 4.6, _ => 8.0 }
+}
+
+/// The tilt in use: straight down from space, free near the ground.
+@overflow(wrap)
+fn tilt(s: State) -> f32 { mix(s.pitch, 1.5706, smooth(12.9, 14.7, ln(s.dist))) }
+
+/// Place the eye and its axes from the point looked at.
+@overflow(wrap)
+fn aim(mut s: State) {
+    let d: f32 = len2(s.tx, s.tz)
+    let a: f32 = d / R
+    let nx: f32 = if d > 0.01 { s.tx / d } else { 1.0 }
+    let nz: f32 = if d > 0.01 { s.tz / d } else { 0.0 }
+    let sa: f32 = sin(a)
+    let ca: f32 = cos(a)
+    // Axes carried along the ground from the anchor to the target.
+    let ex: f32 = nx * nx * ca + nz * nz
+    let ey: f32 = 0.0 - nx * sa
+    let ez: f32 = nx * nz * ca - nz * nx
+    let sx: f32 = nz * nx * ca - nx * nz
+    let sy: f32 = 0.0 - nz * sa
+    let sz: f32 = nz * nz * ca + nx * nx
+    let ux: f32 = nx * sa
+    let uz: f32 = nz * sa
+    let p: f32 = tilt(s)
+    let cp: f32 = cos(p)
+    let sp: f32 = sin(p)
+    let cy: f32 = cos(s.yaw)
+    let sn: f32 = sin(s.yaw)
+    s.fx = sn * cp * ex - sp * ux - cy * cp * sx
+    s.fy = sn * cp * ey - sp * ca - cy * cp * sy
+    s.fz = sn * cp * ez - sp * uz - cy * cp * sz
+    s.vx = sn * sp * ex + cp * ux - cy * sp * sx
+    s.vy = sn * sp * ey + cp * ca - cy * sp * sy
+    s.vz = sn * sp * ez + cp * uz - cy * sp * sz
+    s.rx = cy * ex + sn * sx
+    s.ry = cy * ey + sn * sy
+    s.rz = cy * ez + sn * sz
+    let (px, py, pz) = lift(s.tx, s.tz, s.ty)
+    s.cx = px - s.fx * s.dist
+    s.cy = py - s.fy * s.dist
+    s.cz = pz - s.fz * s.dist
+    s.eyeh = height_of(s.cx, s.cy, s.cz)
+    // Never let the eye sink into the ground.
+    let least: f32 = if s.shot == 6 { 1.2 } else { 14.0 }
+    if s.eyeh < least { s.cy += least - s.eyeh; s.eyeh = least }
+}
+
+/// Height above the sphere, without losing metres to rounding.
+@overflow(wrap)
+fn height_of(x: f32, y: f32, z: f32) -> f32 {
+    let q: f32 = x * x + z * z + y * y + 2.0 * R * y
+    q / (sqrt(x * x + z * z + (y + R) * (y + R)) + R)
+}
+
+/// Ground arc position under a point of the screen; false when it shows the sky.
+@overflow(wrap)
+pub fn pick(s: State, u: f32, v: f32) -> (bool, f32, f32) {
+    let kx: f32 = u * 0.5 * s.aspect
+    let ky: f32 = (v - s.rise) * 0.5
+    let dx: f32 = s.fx + s.rx * kx + s.vx * ky
+    let dy: f32 = s.fy + s.ry * kx + s.vy * ky
+    let dz: f32 = s.fz + s.rz * kx + s.vz * ky
+    let l: f32 = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
+    let b: f32 = (s.cx * dx + (s.cy + R) * dy + s.cz * dz) * l
+    let c: f32 = s.cx * s.cx + s.cz * s.cz + s.cy * s.cy + 2.0 * R * s.cy
+    let h: f32 = b * b - c
+    if h < 0.0 || b > 0.0 { return (false, 0.0, 0.0) }
+    let t: f32 = c / (sqrt(h) - b) * l
+    let x: f32 = s.cx + dx * t
+    let y: f32 = s.cy + dy * t
+    let z: f32 = s.cz + dz * t
+    let m: f32 = len2(x, z)
+    if m < 1.0 { return (true, x, z) }
+    let k: f32 = std.f32.atan2(m, y + R) * R / m
+    (true, x * k, z * k)
+}
+
+/// Move the target over the ground by local metres.
+@overflow(wrap)
+fn slide(mut s: State, x: f32, z: f32) {
+    if s.near == 1 {
+        s.tx += x
+        s.tz += z
+        return
+    }
+    let (la, lo) = to_geo(s, x, z)
+    s.lat = std.f64.max(-1.45, std.f64.min(1.45, la))
+    s.lon = lo
+    axes(mut s)
+}
+
+/// The person takes the camera: keep the present view and stop the film.
+@overflow(wrap)
+fn take(mut s: State) {
+    s.idle = 1
+    if s.shot != 0 {
+        s.pitch = tilt(s)
+        s.want = hi(s.dist, 200.0)
+        if s.eyeh < 14.0 { s.pitch = hi(s.pitch, 0.06) }
+        s.shot = 0
+    }
+    s.auto = 0
+    s.hrun = 0
+}
+
+/// Controls. 0 drag, 1 turn and tilt, 2 zoom, 3 pick a target, 4 weapon, 5 burst height,
+/// 6 time of day, 7 launch, 8 camera, 9 clear, 10 fly to a place in degrees, 11 replay,
+/// 12 hours since the burst, 13 stand here, 14 stand nowhere, 15 film speed, 16 shared camera distances, 17 face north.
+@export("gz_input")
+@overflow(wrap)
+pub fn input(mut s: State, kind: i32, a: f32, b: f32, c: f32) {
+    let busy: bool = s.mode == 1
+    // Someone standing in the street can only turn their head.
+    if s.shot == 6 && kind < 2 { s.looky -= a * 1.6; s.lookp = clamp(s.lookp - b * 1.0, -1.2, 0.6); return }
+    match kind {
+        0 => {
+            if busy { return }
+            take(mut s)
+            let k: f32 = lo(s.dist, 9000000.0)
+            let e: f32 = 0.0 - a * k * s.aspect
+            let n: f32 = b * k / hi(0.35, sin(tilt(s)))
+            slide(mut s, e * cos(s.yaw) + n * sin(s.yaw), e * sin(s.yaw) - n * cos(s.yaw))
+        }
+        1 => {
+            if busy { return }
+            take(mut s)
+            s.north = 0
+            s.yaw += a * 3.0
+            s.pitch = clamp(s.pitch + b * 2.2, 0.06, 1.5706)
+        }
+        2 => {
+            if busy { return }
+            take(mut s)
+            let before: f32 = s.want
+            s.want = clamp(s.want * exp(a), if s.mode >= 4 { 2500000.0 } else { 140.0 }, 26000000.0)
+            // Zoom towards the pointer.
+            let (hit, x, z) = pick(s, b, c)
+            if hit && a < 0.0 && s.ty < 1.0 {
+                let k: f32 = 1.0 - s.want / before
+                slide(mut s, (x - s.tx) * k, (z - s.tz) * k)
+            }
+        }
+        3 => {
+            if s.mode != 0 { return }
+            s.idle = 1
+            let (hit, x, z) = pick(s, a, b)
+            if hit {
+                let (la, lo) = to_geo(s, x, z)
+                s.plat = la
+                s.plon = lo
+                s.pinned = 1
+                s.pinf = 0.0
+                s.lost = 0
+            }
+        }
+        4 => { if !busy { s.weapon = a.to_i32(); if s.mode == 0 { ranges(mut s) } } }
+        5 => { if !busy { s.lost = 0; s.surface = a.to_i32(); if s.mode == 0 { ranges(mut s) } } }
+        6 => { s.sky = a.to_i32() }
+        7 => { if s.mode == 0 { s.mode = 3; s.idle = 1 } }
+        8 => {
+            if s.mode == 2 {
+                if s.surface == 3 && a > 0.5 { return }
+                if a < 0.5 { take(mut s); return }
+                s.shot = a.to_i32()
+                s.auto = 0
+                s.hrun = 0
+                if s.shot != 5 { s.hours = 0.0 }
+                if s.shot == 2 || s.shot == 6 { s.hush = -1 }
+                if s.shot == 6 { s.looky = 0.0; s.lookp = 0.0 }
+                if s.shot == 5 { s.hrun = 1; if s.hours > 47.0 { s.hours = 0.0 } }
+            }
+        }
+        9 => {
+            if !busy {
+                if s.shot != 0 { take(mut s) }
+                s.mode = 0
+                s.hours = 0.0
+                s.rate = 1.0
+                s.t = -100.0
+                s.pinned = 0
+                s.bodies = 0
+                s.parts = 0
+                s.ty = 0.0
+                s.focx = 1000000000.0
+                s.want = hi(s.want, 900.0)
+                s.pitch = hi(s.pitch, 0.6)
+                ranges(mut s)
+            }
+        }
+        10 => {
+            if busy { return }
+            s.idle = 1
+            s.mode = 0
+            s.hours = 0.0
+            s.rate = 1.0
+            s.shot = 0
+            s.t = -100.0
+            s.near = 0
+            s.lat = a.to_f64() * RAD
+            s.lon = b.to_f64() * RAD
+            s.plat = s.lat
+            s.plon = s.lon
+            s.pinned = 1
+            axes(mut s)
+            s.tx = 0.0
+            s.tz = 0.0
+            s.ty = 0.0
+            s.bodies = 0
+            s.dist = 5000000.0
+            s.want = c
+            s.pitch = 0.62
+            s.cutn += 1
+        }
+        11 => { if s.mode == 2 { s.mode = 3 } }
+        12 => {
+            if s.mode == 2 && s.surface < 2 {
+                s.hours = clamp(a, 0.0, 48.0)
+                s.hrun = 0
+                s.auto = 0
+                s.shot = 5
+            }
+        }
+        13 => {
+            if s.mode != 0 { return }
+            let (hit, x, z) = pick(s, a, b)
+            if hit {
+                let (la, lo) = to_geo(s, x, z)
+                s.ylat = la
+                s.ylon = lo
+                s.you = 1
+                s.idle = 1
+            }
+        }
+        14 => { s.you = 0; if s.shot == 6 { s.shot = 2; s.hush = -1 } }
+        15 => { s.rate = a }
+        17 => { s.north = 1 }
+        16 => { s.mover = a; s.mcloud = b }
+        _ => {}
+    }
+}
+
+/// Choose the street to watch from: close enough to lose its buildings, and across water if there is any.
+@overflow(wrap)
+fn choose_street(mut s: State, land: [u8], urb: [u8], marks: [f32]) {
+    if s.you == 1 && len2(s.siteX - s.gx, s.siteZ - s.gz) < 26000.0 && s.surface < 3 {
+        // The person stands in the middle of the nearest street, looking towards the burst.
+        s.sitedir = std.f32.atan2(s.gx - s.siteX, s.siteZ - s.gz)
+        return
+    }
+    let sea: bool = s.surface == 2
+    let want: f32 = if sea { clamp(s.ctop * 1.05, 600.0, 14000.0) } else { clamp(s.r5 * 0.86, 230.0, 21000.0) }
+    let best: f32 = -10.0
+    for i: i32 in 0..96 {
+        let a: f32 = i.to_f32() / 96.0 * TAU
+        let d: f32 = want * (0.9 + 0.1 * (i % 3).to_f32())
+        let x: f32 = s.gx + sin(a) * d
+        let z: f32 = s.gz - cos(a) * d
+        if len2(x, z) > 30000.0 { continue }
+        let (la, lon) = to_geo(s, x, z)
+        let v: f32 = urban_at(urb, x, z)
+        if (land_at(land, la, lon) < 0.5 && !sea) || river_at(s, x, z) < 130.0 { v -= 3.0 }
+        // A landmark between the camera and the burst makes the better picture.
+        for m: u32 in 0..MARKS.to_u32() {
+            let o: u32 = m * 8
+            if marks[o + 7] < 0.5 { continue }
+            let dx: f32 = marks[o + 5] - x
+            let dz: f32 = marks[o + 6] - z
+            let along: f32 = 0.0 - dx * sin(a) + dz * cos(a)
+            let off: f32 = abs(dx * cos(a) + dz * sin(a))
+            if along > 260.0 + marks[o + 4] && along < 1150.0 && off < 60.0 + along * 0.38 && off > 40.0 { v += 1.2 }
+            if len2(dx, dz) < marks[o + 4] + 60.0 { v -= 2.0 }
+        }
+        // Water between the camera and the burst mirrors the fireball.
+        for q: i32 in 1..4 {
+            let w: f32 = q.to_f32() * 90.0 + 40.0
+            if river_at(s, x - sin(a) * w, z + cos(a) * w) < 100.0 { v += 0.09 }
+        }
+        if v > best {
+            best = v
+            s.siteX = x
+            s.siteZ = z
+            s.sitedir = a + TAU * 0.5
+        }
+    }
+}
+
+/// Advance the world by `dt` seconds. Returns one bit per sound: 1 falling, 2 flash, 4 shock wave;
+/// then 8 city map, 16 buildings and 32 loose pieces changed.
+@export("gz_tick")
+@overflow(wrap)
+pub fn tick(mut s: State, land: [u8], elev: [u8], cities: [f32], mut locs: [f32], mut urb: [u8], mut inst: [f32], mut still: [f32], mut live: [f32], mut mind: [f32], mut heap: [f32], mut parts: [f32], mut marks: [f32], dt: f32) -> i32 {
+    let ev: i32 = 0
+    if s.mode < 2 && s.mode != 1 { s.rate = 1.0 }
+    // The film runs at its own speed; the camera always moves at the person's.
+    let sdt: f32 = dt * s.rate
+    s.time += sdt
+    if s.mode >= 4 { s.volley += sdt }
+    if s.mode == 5 && s.auto == 0 {
+        // Turn the planet slowly so the war shows on every side.
+        s.lon += (sdt * 0.115).to_f64()
+        axes(mut s)
+    }
+    if s.mode == 2 && s.hrun == 1 { s.hours = lo(48.0, s.hours + sdt * 3.2) }
+    s.shake = s.shake * exp(0.0 - dt * 0.9)
+    s.pinf = lo(1.0, s.pinf + dt * 2.5)
+    if s.idle == 0 {
+        s.lon += (dt * 0.035).to_f64()
+        axes(mut s)
+    }
+
+    if s.mode == 3 {
+        // Launch: fix the frame on the target and choose the camera's street.
+        if s.t > -50.0 && s.t < 9000.0 && s.pinned == 0 { s.plat = s.blat; s.plon = s.blon }
+        let (tla, tlo) = to_geo(s, s.tx, s.tz)
+        if s.t < -50.0 {
+            if s.pinned == 1 { s.blat = s.plat; s.blon = s.plon } else { s.blat = tla; s.blon = tlo }
+        }
+        s.mode = 0
+        s.hours = 0.0
+        s.hrun = 0
+        s.rate = 1.0
+        s.lost = 0
+        if s.surface == 2 && !to_sea(mut s, land) {
+            s.lost = 1
+            s.t = -100.0
+            return 0
+        }
+        let (qx, qz) = to_arc(s, s.blat, s.blon)
+        if s.near == 0 || len2(qx, qz) > 26000.0 {
+            settle(mut s, land, elev, cities, mut locs, mut urb, mut marks, s.blat, s.blon)
+            let (x, z) = to_arc(s, tla, tlo)
+            s.tx = x
+            s.tz = z
+        }
+        let (gx, gz) = to_arc(s, s.blat, s.blon)
+        s.gx = gx
+        s.gz = gz
+        ranges(mut s)
+        // Westerly winds carry most fallout east.
+        s.wind = TAU * 0.25 + (rnd((s.blat * 900.0).to_i32(), (s.blon * 900.0).to_i32(), 6) - 0.5) * 0.9
+        if s.you == 1 {
+            let (yx, yz) = to_arc(s, s.ylat, s.ylon)
+            s.ydist = len2(yx - gx, yz - gz)
+            if s.ydist < 26000.0 {
+                yx = std.f32.floor(yx / BLOCK + 0.5) * BLOCK
+                s.ydist = len2(yx - gx, yz - gz)
+            }
+            s.siteX = yx
+            s.siteZ = yz
+        }
+        choose_street(mut s, land, urb, marks)
+        s.ts = hi(0.05, arrival(s, len2(s.siteX - gx, s.siteZ - gz)) / 2.6)
+        // Someone in the street hears it as late as they would in life.
+        if watched(s) { s.ts = hi(1.0, arrival(s, s.ydist) / 60.0) }
+        s.looky = 0.0
+        s.lookp = 0.0
+        s.mode = 1
+        s.t = if s.surface == 3 { -3.0 } else { FALL }
+        s.pitch = tilt(s)
+        s.shot = if s.surface == 3 { 7 } else { 1 }
+        s.auto = 1
+        s.ty = 0.0
+        s.parts = 0
+        s.rang = 0
+        s.spin = 1.0
+        for i: u32 in 0..heap.len().to_u32() { heap[i] = 0.0 }
+        for i: u32 in 0..PARTS.to_u32() { parts[i * 12 + 8] = 0.0 }
+        build(mut s, land, urb, mut inst, mut still, mut live, mut mind, mut marks, gx, gz, false)
+        if s.surface != 3 { ev = ev | 1 }
+    }
+
+    if s.mode == 1 || s.mode == 2 {
+        let was: f32 = s.t
+        s.t += sdt
+        if s.mode == 1 && s.t >= CUT && was < CUT && s.surface != 3 {
+            build(mut s, land, urb, mut inst, mut still, mut live, mut mind, mut marks, s.siteX + sin(s.sitedir) * 170.0, s.siteZ - cos(s.sitedir) * 170.0, true)
+            s.shot = if watched(s) { 6 } else { 2 }
+            s.hush = -1
+        }
+        if s.t >= 0.0 && was < 0.0 { s.mode = 2; ev = ev | 2 }
+        if s.mode == 2 && s.surface != 3 {
+            // Sound comes with the shock, long after the light. Far views get it sooner than life.
+            let d: f32 = if s.shot == 6 { s.ydist } else { lo(len2(s.cx - s.gx, s.cz - s.gz), front(s, 5.0)) }
+            let here: bool = front(s, s.t) > d
+            if !here { s.rang = 0 }
+            if here && s.rang == 0 { s.rang = 1; s.shake = if s.shot == 6 { 1.5 } else { 1.0 }; ev = ev | 4 }
+        }
+        if s.auto == 1 && s.mode == 2 && s.surface != 3 {
+            // Wait for the shock to pass the person before leaving the street.
+            let late: f32 = if watched(s) { hi(0.0, arrival(s, s.ydist) / s.ts - 3.0) } else { 0.0 }
+            if s.t > 10.0 + late && (s.shot == 2 || s.shot == 6) { s.shot = 3 }
+            if s.t > 24.0 + late && s.shot == 3 { s.shot = 4 }
+            if s.t > 33.0 + late && s.shot == 4 && s.surface < 2 { s.shot = 5; s.hrun = 1 }
+        }
+    }
+
+    // Camera moves.
+    if s.shot == 1 {
+        s.ty -= 300.0 * dt
+        let k: f32 = 1.0 - exp(0.0 - dt * 3.4)
+        let fast: f32 = 1.0 - exp(0.0 - dt * 7.0)
+        s.tx += (s.gx - s.tx) * fast
+        s.tz += (s.gz - s.tz) * fast
+        s.ty += (bomb_y(s) - s.ty) * fast
+        let ld: f32 = ln(s.dist)
+        s.dist = exp(ld + (ln(weapon_len(s.weapon) * 2.7) - ld) * k)
+        s.pitch += (0.42 - s.pitch) * k
+        s.yaw += dt * 0.25
+        s.want = s.dist
+    } else {
+        if s.shot > 1 {
+            let gx: f32 = s.siteX + sin(s.sitedir) * 165.0
+            let gz: f32 = s.siteZ - cos(s.sitedir) * 165.0
+            let gp: f32 = 0.0 - clamp(std.f32.atan2(s.hob, len2(s.gx - s.siteX, s.gz - s.siteZ)) * 0.55, 0.02, 0.26)
+            let gy: f32 = 74.0 - 255.0 * sin(gp)
+            let gd: f32 = 255.0
+            let gw: f32 = s.sitedir
+            if s.shot == 3 {
+                gx = s.gx
+                gz = s.gz
+                gy = s.ctop * 0.43
+                gd = hi(s.ctop * 2.1, s.mcloud)
+                gp = 0.03
+                gw = s.sitedir + (s.t - 10.0) * 0.018
+            }
+            if s.shot == 4 {
+                gx = s.gx
+                gz = s.gz
+                gy = 0.0
+                gd = hi(hi(s.r1, hi(s.rburn, s.rrad)) * 3.4, s.mover)
+                gp = 1.12
+                if s.surface == 2 { gd = hi(gd, s.ctop * 4.0); gp = 0.75 }
+                // Leave room for the summary beside the rings.
+                if s.aspect > 1.2 { gx += cos(s.yaw) * gd * 0.13; gz += sin(s.yaw) * gd * 0.13 }
+            }
+            if s.shot == 5 {
+                // Far enough back to hold the whole plume.
+                gd = hi(hi(s.r1, hi(s.rburn, s.rrad)) * 3.0, hi(s.plume * 2.1 / clamp(s.aspect, 0.6, 1.3), s.mover))
+                gx = s.gx + sin(s.wind) * s.plume * 0.55
+                gz = s.gz - cos(s.wind) * s.plume * 0.55
+                gy = 0.0
+                gp = 1.2
+                gw = 0.0
+                if s.aspect > 1.2 { gx += cos(s.yaw) * gd * 0.18; gz += sin(s.yaw) * gd * 0.18 }
+            }
+            if s.shot == 6 {
+                gw = s.sitedir + s.looky
+                // Eyes settle on the fireball, then follow the cloud up. The shock throws the person down.
+                let up: f32 = clamp(std.f32.atan2(hi(s.hob, 40.0) + (if s.t > 0.0 { s.t * 60.0 } else { 0.0 }), s.ydist) * 0.8, 0.03, 0.5)
+                gp = 0.0 - up + s.lookp
+                let eye: f32 = if s.rang == 1 && psi(s, s.ydist) > 2.5 { 0.5 } else { 1.7 }
+                gx = s.siteX + sin(gw) * 255.0 * cos(gp)
+                gz = s.siteZ - cos(gw) * 255.0 * cos(gp)
+                gy = eye - 255.0 * sin(gp)
+            }
+            if s.shot == 7 {
+                gx = s.gx
+                gz = s.gz
+                gy = 0.0
+                gd = 7800000.0
+                gp = 1.5
+                gw = 0.0
+            }
+            if s.hush == -1 {
+                s.tx = gx
+                s.tz = gz
+                s.ty = gy
+                s.dist = gd
+                s.pitch = gp
+                s.yaw = gw
+                s.hush = 0
+                s.cutn += 1
+            }
+            // Ease in, so a pull-back starts gently.
+            let k: f32 = 1.0 - exp(0.0 - dt * (if s.shot == 2 { 3.0 } else { if s.shot == 6 { 9.0 } else { 0.85 } }))
+            let ld: f32 = ln(s.dist)
+            s.dist = exp(ld + (ln(gd) - ld) * k)
+            s.tx += (gx - s.tx) * k
+            s.tz += (gz - s.tz) * k
+            s.ty += (gy - s.ty) * k
+            s.pitch += (gp - s.pitch) * k
+            while s.yaw - gw > TAU * 0.5 { s.yaw -= TAU }
+            while gw - s.yaw > TAU * 0.5 { s.yaw += TAU }
+            s.yaw += (gw - s.yaw) * k
+            s.want = s.dist
+        } else {
+            let ld: f32 = ln(s.dist)
+            s.dist = exp(ld + (ln(s.want) - ld) * (1.0 - exp(0.0 - dt * 5.0)))
+            s.ty = s.ty * exp(0.0 - dt * 1.2)
+            if s.north == 1 {
+                while s.yaw > TAU * 0.5 { s.yaw -= TAU }
+                while s.yaw < 0.0 - TAU * 0.5 { s.yaw += TAU }
+                s.yaw = s.yaw * exp(0.0 - dt * 2.5)
+                if abs(s.yaw) < 0.001 { s.yaw = 0.0; s.north = 0 }
+            }
+        }
+    }
+    s.spin += ((if s.shot == 4 || s.shot == 5 { if s.surface == 2 { 1.0 } else { 0.0 } } else { 1.0 }) - s.spin) * lo(1.0, dt * 1.5)
+
+    // Fix or free the local frame as the view comes and goes.
+    if s.shot == 0 {
+        let (tla, tlo) = to_geo(s, s.tx, s.tz)
+        if s.near == 1 && (s.dist > 100000.0 && (s.mode == 0 || s.dist > 9500000.0)) {
+            s.near = 0
+            s.lat = tla
+            s.lon = tlo
+            s.tx = 0.0
+            s.tz = 0.0
+            axes(mut s)
+            s.cutn += 1
+            s.bodies = 0
+            s.inst = 0
+        }
+        if s.mode < 4 && (s.near == 0 && s.dist < 90000.0) || (s.near == 1 && s.dist < 90000.0 && len2(s.tx, s.tz) > 30000.0) {
+            settle(mut s, land, elev, cities, mut locs, mut urb, mut marks, tla, tlo)
+            s.bodies = 0
+            if s.mode == 2 {
+                let (gx, gz) = to_arc(s, s.blat, s.blon)
+                s.gx = gx
+                s.gz = gz
+                choose_street(mut s, land, urb, marks)
+            }
+        }
+    }
+    if s.near == 0 && s.mode == 2 {
+        let (gx, gz) = to_arc(s, s.blat, s.blon)
+        s.gx = gx
+        s.gz = gz
+    }
+    if s.near == 1 && s.dist < 45000.0 && s.shot == 0 {
+        // Stream buildings as the view moves; loose pieces stay while they are in sight.
+        let d: f32 = len2(s.tx - s.focx, s.tz - s.focz)
+        if d > (if s.bodies > 0 { 2500.0 } else { 350.0 }) {
+            build(mut s, land, urb, mut inst, mut still, mut live, mut mind, mut marks, s.tx, s.tz, false)
+        }
+    }
+
+    if s.mode == 2 && s.near == 1 && sdt > 0.0 {
+        let step: f32 = lo(sdt, 0.034)
+        collapse(mut s, still, mut live, mut mind, mut heap, mut parts, step)
+    }
+    if s.mode == 1 && s.shot == 1 {
+        let y: f32 = bomb_y(s)
+        if roll(mut s.rng) < 0.3 { puff(mut s, mut parts, s.gx, y + weapon_len(s.weapon) * 1.2, s.gz, 0.0, -150.0, 0.0, 0.3, 0.5, 4) }
+    }
+    if sdt > 0.0 { particles(mut s, mut parts, sdt) }
+    aim(mut s)
+    let d: i32 = s.dirty
+    s.dirty = 0
+    ev | (d << 3)
+}
+
+@overflow(wrap)
+fn watched(s: State) -> bool { s.you == 1 && s.ydist < 26000.0 && s.surface < 3 }
+
+/// Move an underwater target to the nearest deep water. False when there is none within reach.
+@overflow(wrap)
+fn to_sea(mut s: State, land: [u8]) -> bool {
+    if land_at(land, s.blat, s.blon) < -2.0 { return true }
+    for r: i32 in 1..40 {
+        for k: i32 in 0..48 {
+            let a: f32 = k.to_f32() / 48.0 * TAU
+            let d: f64 = (r.to_f32() * 1500.0).to_f64() / R.to_f64()
+            let la: f64 = s.blat + d * cos(a).to_f64()
+            let lon: f64 = s.blon + d * sin(a).to_f64() / std.f64.cos(s.blat)
+            if land_at(land, la, lon) < -2.0 { s.blat = la; s.blon = lon; return true }
+        }
+    }
+    false
+}
+
+/// Put the film back to the moment of the burst, with every building whole again.
+@export("gz_rewind")
+@overflow(wrap)
+pub fn rewind(mut s: State, land: [u8], urb: [u8], mut inst: [f32], mut still: [f32], mut live: [f32], mut mind: [f32], mut heap: [f32], mut parts: [f32], mut marks: [f32]) {
+    if s.mode != 2 || s.near == 0 { return }
+    for i: u32 in 0..heap.len().to_u32() { heap[i] = 0.0 }
+    for i: u32 in 0..PARTS.to_u32() { parts[i * 12 + 8] = 0.0 }
+    s.parts = 0
+    s.t = 0.0
+    if s.surface != 3 { build(mut s, land, urb, mut inst, mut still, mut live, mut mind, mut marks, s.siteX + sin(s.sitedir) * 170.0, s.siteZ - cos(s.sitedir) * 170.0, true) }
+}
+
+/// Move the scene on without moving the camera or drawing. Used to jump along the timeline.
+@export("gz_skip")
+@overflow(wrap)
+pub fn skip(mut s: State, still: [f32], mut live: [f32], mut mind: [f32], mut heap: [f32], mut parts: [f32], dt: f32) {
+    if s.mode != 2 { return }
+    s.t += dt
+    if s.surface == 3 || s.near == 0 { return }
+    collapse(mut s, still, mut live, mut mind, mut heap, mut parts, dt)
+    particles(mut s, mut parts, dt)
+}
+
+/// Save or restore the film's clock beside a saved copy of the loose pieces.
+@export("gz_clock")
+@overflow(wrap)
+pub fn clock(mut s: State, mut v: [f32], put: i32) {
+    if put == 0 {
+        v[0] = s.t
+        v[1] = s.parts.to_f32()
+        v[2] = s.gen.to_f32()
+    } else {
+        s.t = v[0]
+        s.parts = v[1].to_i32()
+    }
+}
+
+@overflow(wrap)
+fn bomb_y(s: State) -> f32 { s.hob + hi(0.0, 0.0 - s.t) * 300.0 }
+
+/// Set four floats at once.
+@overflow(wrap)
+fn set(mut u: [f32], i: u32, a: f32, b: f32, c: f32, d: f32) {
+    u[i * 4] = a
+    u[i * 4 + 1] = b
+    u[i * 4 + 2] = c
+    u[i * 4 + 3] = d
+}
+
+/// Screen position of a ground point: x, y and whether it can be seen.
+@overflow(wrap)
+pub fn project(s: State, x: f32, z: f32) -> (f32, f32, f32) {
+    let (px, py, pz) = lift(x, z, 0.0)
+    let dx: f32 = px - s.cx
+    let dy: f32 = py - s.cy
+    let dz: f32 = pz - s.cz
+    let f: f32 = dx * s.fx + dy * s.fy + dz * s.fz
+    let facing: f32 = 0.0 - (dx * px + dy * (py + R) + dz * pz)
+    if f <= 0.0 || facing <= 0.0 { return (0.0, 0.0, 0.0) }
+    ((dx * s.rx + dy * s.ry + dz * s.rz) / f / (0.5 * s.aspect), (dx * s.vx + dy * s.vy + dz * s.vz) / f / 0.5 + s.rise, 1.0)
+}
+
+/// Write everything the shaders need for this frame into `u`, and what the page needs into `hud`.
+@export("gz_frame")
+@overflow(wrap)
+pub fn frame(mut s: State, ids: [u8], mut u: [f32], mut hud: [f32], w: f32, h: f32, dt: f32) {
+    s.aspect = w / h
+    aim(mut s)
+    let shx: f32 = s.shake * s.shake * (sin(s.time * 61.0) + sin(s.time * 37.0)) * 0.006
+    let shy: f32 = s.shake * s.shake * (sin(s.time * 53.0) + sin(s.time * 43.0)) * 0.008
+    let near: f32 = lo(if s.eyeh < 2000.0 { hi(1.0, s.eyeh * 0.02) } else { s.eyeh * 0.3 }, s.dist * 0.2)
+    let hor: f32 = sqrt(2.0 * R * s.eyeh + s.eyeh * s.eyeh)
+    let far: f32 = hor * 1.3 + 120000.0
+    s.zn = near
+    s.zf = far
+
+    // Keep last frame's view for motion blur, unless the film has just cut.
+    let ox: f32 = u[16]
+    let oy: f32 = u[17]
+    let oz: f32 = u[18]
+    for i: u32 in 0..16 { u[112 + i] = u[i] }
+    let kx: f32 = 1.0 / (0.5 * s.aspect)
+    let ky: f32 = 2.0
+    let za: f32 = (far + near) / (far - near)
+    let zb: f32 = -2.0 * far * near / (far - near)
+    s.rise += ((if s.mode == 0 { 0.2 } else { 0.0 }) - s.rise) * (1.0 - exp(0.0 - dt * 3.0))
+    shy += s.rise
+    let rx: f32 = s.rx * kx + s.fx * shx
+    let ry: f32 = s.ry * kx + s.fy * shx
+    let rz: f32 = s.rz * kx + s.fz * shx
+    let vx: f32 = s.vx * ky + s.fx * shy
+    let vy: f32 = s.vy * ky + s.fy * shy
+    let vz: f32 = s.vz * ky + s.fz * shy
+    set(mut u, 0, rx, vx, s.fx * za, s.fx)
+    set(mut u, 1, ry, vy, s.fy * za, s.fy)
+    set(mut u, 2, rz, vz, s.fz * za, s.fz)
+    set(mut u, 3, 0.0, 0.0, zb, 0.0)
+    let cut: bool = hud[31] != s.cutn.to_f32()
+    hud[31] = s.cutn.to_f32()
+    if cut {
+        for i: u32 in 0..16 { u[112 + i] = u[i] }
+        set(mut u, 32, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        set(mut u, 32, s.cx - ox, s.cy - oy, s.cz - oz, 1.0)
+    }
+    set(mut u, 4, s.cx, s.cy, s.cz, s.eyeh)
+    set(mut u, 5, s.rx * 0.5 * s.aspect, s.ry * 0.5 * s.aspect, s.rz * 0.5 * s.aspect, 0.0)
+    set(mut u, 6, s.vx * 0.5, s.vy * 0.5, s.vz * 0.5, 0.0)
+    let rk: f32 = 0.5 * s.rise
+    set(mut u, 7, s.fx - s.vx * rk, s.fy - s.vy * rk, s.fz - s.vz * rk, rk)
+
+    // Sunlight. From space the edge of night is in view; near the ground the sun is placed for the scene.
+    let up: f32 = smooth(10.3, 12.6, ln(hi(s.dist, s.eyeh)))
+    let sky: i32 = if s.surface == 3 && (s.mode == 1 || s.mode == 2) { 2 } else { s.sky }
+    let el: f32 = match sky { 0 => mix(0.55, 0.62, up), 1 => mix(0.10, 0.12, up), _ => mix(0.62, -0.30, up) }
+    let az: f32 = mix(-2.15, -1.75, up)
+    s.sunx = sin(az) * cos(el)
+    s.suny = sin(el)
+    s.sunz = 0.0 - cos(az) * cos(el)
+    set(mut u, 8, s.sunx, s.suny, s.sunz, if sky == 2 { 1.0 - up } else { 0.0 })
+    set(mut u, 9, w, h, s.time, dt)
+    set(mut u, 10, near, far, s.dist, s.t)
+    let flat: f32 = smooth(10.5, 11.6, ln(s.dist))
+    if s.near == 0 { flat = 1.0 }
+    set(mut u, 11, s.ex, s.ey, s.ez, flat)
+    set(mut u, 12, s.ux, s.uy, s.uz, mix(1.0, 7.0, smooth(11.5, 14.5, ln(s.dist))))
+    set(mut u, 13, s.sx, s.sy, s.sz, s.base * (1.0 - flat))
+
+    // The burst.
+    let t: f32 = s.t
+    let on: bool = s.mode == 2
+    let (bx, by, bz) = lift(s.gx, s.gz, s.hob)
+    let shock: f32 = if on && s.surface != 3 { front(s, t) } else { 0.0 }
+    set(mut u, 14, bx, by, bz, shock)
+    let hc: f32 = 0.0
+    let light: f32 = 0.0
+    let wet: bool = s.surface == 2
+    if on && s.surface != 3 {
+        let g: f32 = 1.0 - exp(0.0 - pow(t / (if wet { 3.5 } else { 11.0 }), 1.3))
+        let ball: f32 = s.rfire * (1.0 - exp(0.0 - t * 5.0))
+        hc = s.hob + (s.ctop * 0.8 - s.hob) * g
+        let ra: f32 = s.ccap * 0.74 * g
+        let rb: f32 = ball * (1.0 - g) + s.ccap * 0.56 * g
+        // The column of water falls back into a cloud of spray.
+        if wet { hc = hc * (1.0 - 0.55 * smooth(12.0, 30.0, t)) }
+        set(mut u, 15, hc, ra, rb, if wet { 0.0 } else { exp(0.0 - t / 6.0) })
+        set(mut u, 16, if wet { s.ctop * 0.15 * smooth(0.0, 1.2, t) } else { s.rfire * 0.4 * smooth(1.8, 6.0, t) + s.ccap * 0.15 * g }, s.spin, s.surface.to_f32(), s.ctop)
+        light = exp(0.0 - t * 9.0) * 1.2 + 0.9 * smooth(0.0, 0.5, t) * exp(0.0 - t / 2.6) + 0.10 * exp(0.0 - t / 10.0)
+        if wet { light = exp(0.0 - t * 7.0) * 0.15 }
+    } else {
+        set(mut u, 15, 0.0, 0.0, 0.0, 0.0)
+        set(mut u, 16, 0.0, 0.0, 0.0, 1.0)
+    }
+    let (lx, ly, lz) = lift(s.gx, s.gz, if on { lo(hc, s.hob + s.rfire * 4.0) } else { s.hob })
+    set(mut u, 17, lx, ly, lz, light)
+    set(mut u, 18, s.gx, s.gz, s.rfire, if on && s.surface < 2 { s.rburn } else { 0.0 })
+    set(mut u, 19, s.r20, s.r5, s.r1, s.rburn)
+    // Range rings: a preview on the pinned target, then the result on the overhead view.
+    let ring: f32 = 0.0
+    let px: f32 = s.gx
+    let pz: f32 = s.gz
+    if s.mode == 0 && s.pinned == 1 && s.surface != 3 {
+        let (qx, qz) = to_arc(s, s.plat, s.plon)
+        px = qx
+        pz = qz
+        ring = s.pinf * 0.75
+    }
+    if on && s.surface != 3 && (s.shot == 4 || s.shot == 0) { ring = smooth(s.r5 * 1.2, s.r5 * 3.0, s.eyeh) }
+    set(mut u, 20, s.rrad, ring, px, pz)
+    set(mut u, 21, s.rcos, s.rsin, s.rphase, if s.near == 1 { s.river } else { 0.0 })
+
+    // Sun shadows cover the ground around the point looked at.
+    let sr: f32 = clamp(s.dist * 1.35, 420.0, 7000.0)
+    let shade: bool = s.near == 1 && s.eyeh < 9000.0
+    let ax: f32 = 0.0 - s.sunz
+    let az2: f32 = s.sunx
+    let al: f32 = 1.0 / len2(ax, az2)
+    ax = ax * al
+    az2 = az2 * al
+    let qx: f32 = s.suny * az2
+    let qy: f32 = s.sunz * ax - s.sunx * az2
+    let qz: f32 = 0.0 - s.suny * ax
+    let grain: f32 = sr / 1024.0
+    let mx: f32 = std.f32.floor((s.tx * ax + s.tz * az2) / grain) * grain
+    let my: f32 = std.f32.floor((s.tx * qx + s.tz * qz) / grain) * grain
+    let zr: f32 = 1.0 / (sr * 2.0 + 900.0)
+    set(mut u, 22, sr, s.tx, s.tz, if shade { 1.0 } else { 0.0 })
+    set(mut u, 24, ax / sr, qx / sr, 0.0 - s.sunx * zr, 0.0)
+    set(mut u, 25, 0.0, qy / sr, 0.0 - s.suny * zr, 0.0)
+    set(mut u, 26, az2 / sr, qz / sr, 0.0 - s.sunz * zr, 0.0)
+    set(mut u, 27, (s.cx * ax + s.cz * az2 - mx) / sr, (s.cx * qx + s.cy * qy + s.cz * qz - my) / sr, 0.0 - (s.cx * s.sunx + s.cy * s.suny + s.cz * s.sunz - s.tx * s.sunx - s.tz * s.sunz) * zr, 1.0)
+    let flash: f32 = if on && s.surface < 2 { exp(0.0 - t * 5.5) * smooth(0.0, 0.03, t) } else { 0.0 }
+    set(mut u, 23, if on { s.rcrater } else { 0.0 }, s.kt, 1.0, flash)
+
+    // The ground mesh is centred under the eye, dense near and coarse far away.
+    let m: f32 = len2(s.cx, s.cz)
+    let arc: f32 = std.f32.atan2(m, s.cy + R)
+    let gk: f32 = if m > 0.5 { arc * R / m } else { 1.0 }
+    set(mut u, 33, s.cx * gk, s.cz * gk, clamp(s.eyeh * 0.04, 3.0, 60000.0), lo(R * 1.7, (std.f32.acos(clamp(R / (R + s.eyeh), 0.0, 1.0)) + 0.045) * R))
+    let nx: f32 = if m > 0.5 { s.cx / m } else { 1.0 }
+    let nz: f32 = if m > 0.5 { s.cz / m } else { 0.0 }
+    set(mut u, 34, nx * sin(arc), cos(arc), nz * sin(arc), TAU * std.f64.cos(s.lat).to_f32())
+    let wrap: f64 = s.lon / 6.283185307179586 + 0.5
+    set(mut u, 42, 0.0, 0.0, (wrap - std.f64.floor(wrap)).to_f32(), (0.5 - s.lat / 3.141592653589793).to_f32())
+    set(mut u, 35, nx * cos(arc), 0.0 - sin(arc), nz * cos(arc), 0.0)
+    set(mut u, 36, 0.0 - nz, 0.0, nx, 0.0)
+    set(mut u, 37, 1.0, shx, shy, s.sky.to_f32())
+
+    // The hours after: the plume follows the wind while fires eat outwards.
+    set(mut u, 44, if on { s.hours } else { 0.0 }, sin(s.wind), 0.0 - cos(s.wind), if on { s.plume } else { 0.0 })
+    set(mut u, 45, if on { s.rstorm * (0.35 + 0.65 * smooth(0.0, 10.0, s.hours)) } else { 0.0 }, if on && (s.shot == 5 || s.hours > 0.0) { 1.0 } else { 0.0 }, dt * s.rate, 0.0)
+    // The pulse from space, and the wave from under water.
+    let reach: f32 = len2(s.siteX - s.gx, s.siteZ - s.gz) / 8.0
+    set(mut u, 46, if on && s.surface == 3 { pulse(s) * smooth(0.0, 0.5, t) } else { 0.0 }, if on && wet { 1.0 } else { 0.0 }, if on { reach * t } else { 0.0 }, if on && wet { sqrt(s.kt / 21.0) } else { 0.0 })
+
+    // The falling weapon, nose down, turning slowly.
+    let q: f32 = s.time * 0.8
+    let bl: f32 = if s.shot == 1 { 1.0 } else { hi(1.0, s.eyeh * 0.05) }
+    set(mut u, 38, cos(q) * bl, 0.0, sin(q) * bl, 0.0)
+    set(mut u, 39, 0.0, bl, 0.0, 0.0)
+    set(mut u, 40, 0.0 - sin(q) * bl, 0.0, cos(q) * bl, 0.0)
+    let (wx, wy, wz) = lift(s.gx, s.gz, bomb_y(s))
+    set(mut u, 41, wx - s.cx, wy - s.cy, wz - s.cz, if s.mode == 1 { 1.0 } else { 0.0 })
+
+    set(mut u, 43, s.focx, s.focz, s.built, 0.0)
+    let (la, lon) = to_geo(s, s.tx, s.tz)
+    let (sx, sy, sv) = project(s, px, pz)
+    hud[0] = s.dist
+    hud[1] = s.eyeh
+    hud[2] = country_at(ids, la, lon).to_f32()
+    hud[3] = s.mode.to_f32()
+    hud[4] = s.t
+    hud[5] = s.shot.to_f32()
+    hud[6] = sx
+    hud[7] = sy
+    hud[8] = if s.mode == 0 && s.pinned == 1 { sv } else { 0.0 }
+    hud[9] = s.near.to_f32()
+    hud[10] = s.inst.to_f32()
+    hud[11] = s.bodies.to_f32()
+    hud[12] = (if s.parts < PARTS { s.parts } else { PARTS }).to_f32()
+    hud[13] = if s.near == 1 && s.eyeh < 5000.0 { 1.0 } else { 0.0 }
+    hud[14] = shock
+    hud[15] = (la / RAD).to_f32()
+    hud[16] = (lon / RAD).to_f32()
+    hud[17] = s.pinned.to_f32()
+    hud[18] = s.auto.to_f32()
+    hud[19] = s.r20
+    hud[20] = s.r5
+    hud[21] = s.r1
+    hud[22] = s.rburn
+    hud[23] = s.rrad
+    hud[24] = light
+    hud[26] = s.ctop
+    hud[27] = s.gen.to_f32()
+    hud[28] = s.hours
+    hud[29] = s.rate
+    hud[30] = s.lost.to_f32()
+    hud[32] = s.you.to_f32()
+    if s.you == 1 {
+        let (yx, yz) = to_arc(s, s.ylat, s.ylon)
+        let (ax, ay, av) = project(s, yx, yz)
+        hud[33] = ax
+        hud[34] = ay
+        hud[35] = av
+    }
+    hud[36] = s.ydist
+    hud[37] = if s.mode != 0 { arrival(s, s.ydist) / s.ts } else { 0.0 }
+    hud[38] = s.volley
+    hud[39] = s.plume
+    hud[40] = s.surface.to_f32()
+    hud[41] = s.yaw
+    hud[25] = if s.pinned == 1 { country_at(ids, s.plat, s.plon).to_f32() } else { 0.0 }
+}
+
+/// Start over the whole Earth.
+@export("gz_init")
+@overflow(wrap)
+pub fn init(mut s: State, seed: i32) {
+    s.lat = 0.30
+    s.lon = 0.6
+    s.dist = 15500000.0
+    s.want = 15500000.0
+    s.pitch = 0.72
+    s.aspect = 1.6
+    s.t = -100.0
+    s.rng = seed
+    s.weapon = 2
+    s.siteX = 100000000.0
+    s.focx = 1000000000.0
+    s.spin = 1.0
+    s.rate = 1.0
+    s.rise = 0.2
+    axes(mut s)
+    ranges(mut s)
+    aim(mut s)
+}
+
+/// Build entry: keeps every export.
+@export("gz_root")
+pub fn root() -> i32 { 1 }

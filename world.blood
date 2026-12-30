@@ -1,0 +1,330 @@
+namespace groundzero
+
+/// Side of the city map in cells, and the half width it covers in metres.
+pub const URB: i32 = 128
+pub const URBR: f32 = 40000.0
+/// How many cities can shape one place.
+pub const LOCS: i32 = 512
+
+/// Unpack the run-length country map into one id per cell, 1440 by 720.
+@export("gz_countries")
+@overflow(wrap)
+pub fn countries(runs: [u8], mut ids: [u8]) {
+    let at: u32 = 0
+    let i: u32 = 0
+    while i + 1 < runs.len().to_u32() {
+        for _k: u32 in 0..runs[i].to_u32() {
+            if at < ids.len().to_u32() { ids[at] = runs[i + 1]; at += 1 }
+        }
+        i += 2
+    }
+}
+
+/// Fix the local frame's axes at the anchor.
+@overflow(wrap)
+pub fn axes(mut s: State) {
+    let sl: f32 = std.f64.sin(s.lat).to_f32()
+    let cl: f32 = std.f64.cos(s.lat).to_f32()
+    let so: f32 = std.f64.sin(s.lon).to_f32()
+    let co: f32 = std.f64.cos(s.lon).to_f32()
+    s.ex = 0.0 - so
+    s.ey = 0.0
+    s.ez = co
+    s.ux = cl * co
+    s.uy = sl
+    s.uz = cl * so
+    s.sx = sl * co
+    s.sy = 0.0 - cl
+    s.sz = sl * so
+}
+
+/// Latitude and longitude, in radians, of a local arc position.
+@overflow(wrap)
+pub fn to_geo(s: State, x: f32, z: f32) -> (f64, f64) {
+    let d: f32 = len2(x, z)
+    if d < 60000.0 {
+        // Close in, 64-bit steps keep centimetres.
+        let la: f64 = s.lat - z.to_f64() / R.to_f64()
+        return (la, s.lon + x.to_f64() / (R.to_f64() * std.f64.cos(s.lat)))
+    }
+    let a: f32 = d / R
+    let k: f32 = sin(a) / d
+    let lx: f32 = x * k
+    let lz: f32 = z * k
+    let ly: f32 = cos(a)
+    let gx: f32 = s.ex * lx + s.ux * ly + s.sx * lz
+    let gy: f32 = s.ey * lx + s.uy * ly + s.sy * lz
+    let gz: f32 = s.ez * lx + s.uz * ly + s.sz * lz
+    (std.f32.asin(clamp(gy, -1.0, 1.0)).to_f64(), std.f32.atan2(gz, gx).to_f64())
+}
+
+/// Local arc position of a latitude and longitude in radians.
+@overflow(wrap)
+pub fn to_arc(s: State, lat: f64, lon: f64) -> (f32, f32) {
+    let dl: f64 = lon - s.lon
+    let pi: f64 = 3.141592653589793
+    while dl > pi { dl = dl - pi * 2.0 }
+    while dl < 0.0 - pi { dl = dl + pi * 2.0 }
+    let dy: f64 = lat - s.lat
+    let x: f64 = dl * std.f64.cos(s.lat) * R.to_f64()
+    let z: f64 = 0.0 - dy * R.to_f64()
+    if x * x + z * z < 3600000000.0 { return (x.to_f32(), z.to_f32()) }
+    let cl: f32 = std.f64.cos(lat).to_f32()
+    let gx: f32 = cl * std.f64.cos(lon).to_f32()
+    let gy: f32 = std.f64.sin(lat).to_f32()
+    let gz: f32 = cl * std.f64.sin(lon).to_f32()
+    let lx: f32 = gx * s.ex + gy * s.ey + gz * s.ez
+    let ly: f32 = gx * s.ux + gy * s.uy + gz * s.uz
+    let lz: f32 = gx * s.sx + gy * s.sy + gz * s.sz
+    let h: f32 = len2(lx, lz)
+    if h < 0.0000001 { return (0.0, 0.0) }
+    let a: f32 = std.f32.atan2(h, ly) * R / h
+    (lx * a, lz * a)
+}
+
+/// 3D position of an arc position raised `h` metres.
+@overflow(wrap)
+pub fn lift(x: f32, z: f32, h: f32) -> (f32, f32, f32) {
+    let d: f32 = len2(x, z)
+    if d < 0.01 { return (x, h, z) }
+    let a: f32 = d / R
+    let k: f32 = sin(a) / d
+    let q: f32 = sin(a * 0.5)
+    (x * k * (R + h), h * cos(a) - 2.0 * R * q * q, z * k * (R + h))
+}
+
+/// Read a wrapped picture of the globe between its pixels.
+@overflow(wrap)
+fn sample(map: [u8], w: i32, h: i32, lat: f64, lon: f64) -> f32 {
+    let u: f64 = (lon / 6.283185307179586 + 0.5) * w.to_f64() - 0.5
+    let v: f64 = (0.5 - lat / 3.141592653589793) * h.to_f64() - 0.5
+    let fu: f64 = std.f64.floor(u)
+    let fv: f64 = std.f64.floor(v)
+    let a: f32 = (u - fu).to_f32()
+    let b: f32 = (v - fv).to_f32()
+    let x: i32 = (fu.to_i32() + w) % w
+    let x1: i32 = (x + 1) % w
+    let y: i32 = fv.to_i32()
+    if y < 0 { y = 0 }
+    if y > h - 2 { y = h - 2 }
+    let p: f32 = mix(map[(y * w + x).to_u32()].to_f32(), map[(y * w + x1).to_u32()].to_f32(), a)
+    let q: f32 = mix(map[(y * w + w + x).to_u32()].to_f32(), map[(y * w + w + x1).to_u32()].to_f32(), a)
+    mix(p, q, b)
+}
+
+/// Above zero on land. One unit is about 800 metres from the coast.
+pub fn land_at(land: [u8], lat: f64, lon: f64) -> f32 { sample(land, 4096, 2048, lat, lon) - 128.0 }
+
+/// Ground height in metres.
+pub fn elev_at(elev: [u8], lat: f64, lon: f64) -> f32 { sample(elev, 2048, 1024, lat, lon) * 25.5 }
+
+/// Which country holds a point; 0 for the sea.
+@overflow(wrap)
+pub fn country_at(ids: [u8], lat: f64, lon: f64) -> i32 {
+    let x: i32 = ((lon / 6.283185307179586 + 0.5) * 1440.0).to_i32()
+    let y: i32 = ((0.5 - lat / 3.141592653589793) * 720.0).to_i32()
+    if y < 0 || y > 719 { return 0 }
+    ids[(y * 1440 + (x + 1440) % 1440).to_u32()].to_i32()
+}
+
+/// Distance in metres from the river's middle line. Mirrored in the ground shader.
+@overflow(wrap)
+pub fn river_at(s: State, x: f32, z: f32) -> f32 {
+    if s.river < 0.5 { return 9999.0 }
+    let u: f32 = x * s.rcos + z * s.rsin
+    let v: f32 = z * s.rcos - x * s.rsin
+    if abs(u) > 24000.0 { return 9999.0 }
+    abs(v - 650.0 - 420.0 * sin(u / 2100.0 + s.rphase) - 130.0 * sin(u / 560.0 + s.rphase * 2.0))
+}
+
+/// How built up a place is, 0 to 1.
+@overflow(wrap)
+pub fn urban_at(urb: [u8], x: f32, z: f32) -> f32 {
+    let u: f32 = clamp((x / URBR * 0.5 + 0.5) * 128.0 - 0.5, 0.0, 126.0)
+    let v: f32 = clamp((z / URBR * 0.5 + 0.5) * 128.0 - 0.5, 0.0, 126.0)
+    let ix: i32 = u.to_i32()
+    let iz: i32 = v.to_i32()
+    let a: f32 = u - ix.to_f32()
+    let k: u32 = (iz * URB + ix).to_u32()
+    let p: f32 = mix(urb[k].to_f32(), urb[k + 1].to_f32(), a)
+    let q: f32 = mix(urb[k + 128].to_f32(), urb[k + 129].to_f32(), a)
+    mix(p, q, v - iz.to_f32()) / 255.0
+}
+
+/// How far a city of this many people spreads.
+fn spread(pop: f32) -> f32 { hi(700.0, 1500.0 * pow(pop / 100000.0, 0.4)) }
+
+/// List the cities within `reach` of the anchor in local metres.
+@overflow(wrap)
+pub fn gather(mut s: State, land: [u8], cities: [f32], mut locs: [f32], reach: f32, town: bool) {
+    let n: i32 = 0
+    let ring: f64 = (reach / R).to_f64()
+    let cl: f64 = std.f64.cos(s.lat)
+    for i: u32 in 0..cities.len().to_u32() / 3 {
+        let la: f64 = cities[i * 3].to_f64() * RAD
+        if std.f64.abs(la - s.lat) > ring { continue }
+        let lon: f64 = cities[i * 3 + 1].to_f64() * RAD
+        let dl: f64 = std.f64.abs(lon - s.lon)
+        if dl > 3.14159265 { dl = 6.28318531 - dl }
+        if dl * cl > ring * 1.3 { continue }
+        let (x, z) = to_arc(s, la, lon)
+        // Smaller places drop out once the list is full, because the table is sorted by size.
+        if len2(x, z) < reach && n < LOCS - 1 {
+            let k: u32 = (n * 4).to_u32()
+            let p: f32 = cities[i * 3 + 2]
+            locs[k] = x
+            locs[k + 1] = z
+            locs[k + 2] = p
+            locs[k + 3] = spread(p)
+            n += 1
+        }
+    }
+    s.near_n = n
+    if !town { return }
+    // Every place on land has at least a small town, so there is always something to see.
+    s.town = 0.0
+    if land_at(land, s.lat, s.lon) > 0.0 && density(s, locs, 0.0, 0.0) < 500.0 {
+        let q: f32 = rnd((s.lat * 3000.0).to_i32(), (s.lon * 3000.0).to_i32(), 5)
+        s.town = if s.lat < -1.05 { 60.0 } else { 2500.0 + q * 9000.0 }
+        add_town(mut s, mut locs, 0.0, 0.0)
+    }
+}
+
+@overflow(wrap)
+pub fn add_town(mut s: State, mut locs: [f32], x: f32, z: f32) {
+    let k: u32 = (s.near_n * 4).to_u32()
+    locs[k] = x
+    locs[k + 1] = z
+    locs[k + 2] = s.town
+    locs[k + 3] = 700.0
+    s.near_n += 1
+}
+
+/// People per square kilometre at a local position.
+@overflow(wrap)
+pub fn density(s: State, locs: [f32], x: f32, z: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i: u32 in 0..s.near_n.to_u32() {
+        let g: f32 = locs[i * 4 + 3]
+        let dx: f32 = x - locs[i * 4]
+        let dz: f32 = z - locs[i * 4 + 1]
+        let q: f32 = (dx * dx + dz * dz) / (2.0 * g * g)
+        if q < 12.0 { sum += locs[i * 4 + 2] / (TAU * g * g) * 1000000.0 * exp(0.0 - q) }
+    }
+    sum
+}
+
+/// Settle the frame on the last burst, the nearest city or the target itself, and draw its city map.
+@overflow(wrap)
+pub fn settle(mut s: State, land: [u8], elev: [u8], cities: [f32], mut locs: [f32], mut urb: [u8], mut marks: [f32], tla: f64, tlo: f64) {
+    let best: f64 = 1000000000.0
+    s.lat = tla
+    s.lon = tlo
+    axes(mut s)
+    if s.mode != 0 {
+        let (x, z) = to_arc(s, s.blat, s.blon)
+        if len2(x, z) < 26000.0 { best = 0.0; s.lat = s.blat; s.lon = s.blon }
+    }
+    if best > 1.0 {
+        let cl: f64 = std.f64.cos(tla)
+        for i: u32 in 0..cities.len().to_u32() / 3 {
+            let dy: f64 = (cities[i * 3].to_f64() * RAD - tla) * R.to_f64()
+            if std.f64.abs(dy) > 24000.0 { continue }
+            let dx: f64 = (cities[i * 3 + 1].to_f64() * RAD - tlo) * cl * R.to_f64()
+            // Big cities pull from further away.
+            let d: f64 = dx * dx + dy * dy
+            let pull: f64 = std.f64.sqrt(cities[i * 3 + 2].to_f64() / 100000.0)
+            if d < 576000000.0 && d / pull < best {
+                best = d / pull
+                s.lat = cities[i * 3].to_f64() * RAD
+                s.lon = cities[i * 3 + 1].to_f64() * RAD
+            }
+        }
+    }
+    axes(mut s)
+    let (x, z) = to_arc(s, tla, tlo)
+    s.tx = x
+    s.tz = z
+    s.near = 1
+    s.cutn += 1
+    s.base = if land_at(land, s.lat, s.lon) > 0.0 { hi(0.0, elev_at(elev, s.lat, s.lon)) } else { 0.0 }
+    let ix: i32 = (s.lat * 20000.0).to_i32()
+    let iz: i32 = (s.lon * 20000.0).to_i32()
+    place_marks(s, mut marks)
+    s.river = 1.0
+    for k: i32 in 0..24 {
+        // Keep the river clear of the landmarks.
+        let turn: f32 = rnd(ix, iz, 1 + k * 4) * TAU
+        s.rcos = cos(turn)
+        s.rsin = sin(turn)
+        s.rphase = rnd(ix, iz, 2 + k * 4) * TAU
+        let free: bool = true
+        for i: u32 in 0..MARKS.to_u32() {
+            let o: u32 = i * 8
+            if marks[o + 7] > 0.5 && river_at(s, marks[o + 5], marks[o + 6]) < 150.0 + marks[o + 4] { free = false }
+        }
+        if free { break }
+    }
+    gather(mut s, land, cities, mut locs, 110000.0, true)
+    let near: f32 = 0.0
+    for i: u32 in 0..s.near_n.to_u32() {
+        if len2(locs[i * 4], locs[i * 4 + 1]) < 14000.0 { near = hi(near, locs[i * 4 + 2]) }
+    }
+    s.tall = clamp((ln(near + 1.0) / 2.302585 - 4.2) / 2.6, 0.0, 1.0)
+    s.river = if land_at(land, s.lat, s.lon) > 2.0 { 1.0 } else { 0.0 }
+    for j: i32 in 0..URB {
+        for i: i32 in 0..URB {
+            let px: f32 = ((i.to_f32() + 0.5) / 64.0 - 1.0) * URBR
+            let pz: f32 = ((j.to_f32() + 0.5) / 64.0 - 1.0) * URBR
+            let u: f32 = sqrt(density(s, locs, px, pz) / 13000.0)
+            let e: f32 = rnd(i, j, 9) * 0.16 - 0.08
+            urb[(j * URB + i).to_u32()] = (clamp(u + e * smooth(0.02, 0.25, u), 0.0, 1.0) * 255.0).to_u8()
+        }
+    }
+    s.focx = 1000000000.0
+    s.dirty = s.dirty | 1
+}
+
+/// Put every country's name on the screen: x, y, opacity and size for each, biggest first.
+/// Names fade in between the whole-Earth view and the city view, and never overlap.
+@export("gz_labels")
+@overflow(wrap)
+pub fn labels(s: State, places: [f32], mut out: [f32]) {
+    let n: u32 = places.len().to_u32() / 4
+    let h: f32 = s.dist
+    for i: u32 in 0..n {
+        let o: u32 = i * 4
+        out[o + 2] = 0.0
+        if s.shot != 0 || h < 140000.0 { continue }
+        let (x, z) = to_arc(s, places[o].to_f64() * RAD, places[o + 1].to_f64() * RAD)
+        let (px, py, pz) = lift(x, z, 12000.0)
+        let dx: f32 = px - s.cx
+        let dy: f32 = py - s.cy
+        let dz: f32 = pz - s.cz
+        // The surface must face the eye.
+        let facing: f32 = 0.0 - (dx * px + dy * (py + R) + dz * pz) / (R * sqrt(dx * dx + dy * dy + dz * dz))
+        let f: f32 = dx * s.fx + dy * s.fy + dz * s.fz
+        if facing < 0.12 || f < 1.0 { continue }
+        let sx: f32 = (dx * s.rx + dy * s.ry + dz * s.rz) / f / (0.5 * s.aspect)
+        let sy: f32 = (dx * s.vx + dy * s.vy + dz * s.vz) / f / 0.5 + s.rise
+        if abs(sx) > 1.05 || abs(sy) > 1.05 { continue }
+        // Width of the country on a screen one unit tall.
+        let wide: f32 = sqrt(places[o + 2]) * 27800.0 / f
+        let size: f32 = clamp(0.011 + wide * 0.045, 0.0165, 0.036)
+        let a: f32 = smooth(0.028, 0.06, wide) * smooth(13500000.0, 9500000.0, h) * smooth(140000.0, 420000.0, h) * smooth(0.12, 0.3, facing)
+        if a < 0.02 { continue }
+        let half: f32 = places[o + 3] * size * 0.3 / (0.5 * s.aspect)
+        let free: bool = true
+        for j: u32 in 0..i {
+            if out[j * 4 + 2] > 0.0 {
+                let other: f32 = places[j * 4 + 3] * out[j * 4 + 3] * 0.3 / (0.5 * s.aspect)
+                if abs(out[j * 4] - sx) < half + other && abs(out[j * 4 + 1] - sy) < (size + out[j * 4 + 3]) * 1.3 { free = false; break }
+            }
+        }
+        if !free { continue }
+        out[o] = sx
+        out[o + 1] = sy
+        out[o + 2] = a
+        out[o + 3] = size
+    }
+}

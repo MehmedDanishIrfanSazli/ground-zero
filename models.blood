@@ -1,0 +1,325 @@
+namespace groundzero
+
+/// Polar grid for the ground: direction and ring for each corner, then the triangles.
+@export("gz_ground")
+@overflow(wrap)
+pub fn ground(mut pos: [f32], mut idx: [u32], sides: i32, rings: i32) {
+    let k: u32 = 0
+    for j: i32 in 0..rings + 1 {
+        for i: i32 in 0..sides + 1 {
+            let a: f32 = (i % sides).to_f32() / sides.to_f32() * TAU
+            pos[k] = cos(a)
+            pos[k + 1] = sin(a)
+            // The first ring is the single point under the eye.
+            pos[k + 2] = if j == 0 { -1.0 } else { (j - 1).to_f32() / (rings - 1).to_f32() }
+            k += 3
+        }
+    }
+    let n: u32 = 0
+    let w: u32 = (sides + 1).to_u32()
+    for j: u32 in 0..rings.to_u32() {
+        for i: u32 in 0..sides.to_u32() {
+            let a: u32 = j * w + i
+            idx[n] = a
+            idx[n + 1] = a + 1
+            idx[n + 2] = a + w
+            idx[n + 3] = a + 1
+            idx[n + 4] = a + w + 1
+            idx[n + 5] = a + w
+            n += 6
+        }
+    }
+}
+
+@overflow(wrap)
+fn lattice(x: i32, y: i32, z: i32, n: i32, s: i32) -> f32 {
+    let m: i32 = n - 1
+    rnd((x & m) + (z & m) * 157, y & m, s)
+}
+
+@overflow(wrap)
+fn value3(x: f32, y: f32, z: f32, n: i32, s: i32) -> f32 {
+    let ix: i32 = cell(x)
+    let iy: i32 = cell(y)
+    let iz: i32 = cell(z)
+    let a: f32 = smooth(0.0, 1.0, x - ix.to_f32())
+    let b: f32 = smooth(0.0, 1.0, y - iy.to_f32())
+    let c: f32 = z - iz.to_f32()
+    let r: f32 = 0.0
+    for k: i32 in 0..2 {
+        let p: f32 = mix(lattice(ix, iy, iz + k, n, s), lattice(ix + 1, iy, iz + k, n, s), a)
+        let q: f32 = mix(lattice(ix, iy + 1, iz + k, n, s), lattice(ix + 1, iy + 1, iz + k, n, s), a)
+        let v: f32 = mix(p, q, b)
+        let t: f32 = smooth(0.0, 1.0, c)
+        r += v * (if k == 0 { 1.0 - t } else { t })
+    }
+    r
+}
+
+/// Distance to the nearest scattered point, as billows: 1 at a point, 0 far from any.
+@overflow(wrap)
+fn billow(x: f32, y: f32, z: f32, n: i32, s: i32) -> f32 {
+    let ix: i32 = cell(x)
+    let iy: i32 = cell(y)
+    let iz: i32 = cell(z)
+    let best: f32 = 9.0
+    for k: i32 in -1..2 {
+        for j: i32 in -1..2 {
+            for i: i32 in -1..2 {
+                let dx: f32 = (ix + i).to_f32() + lattice(ix + i, iy + j, iz + k, n, s) - x
+                let dy: f32 = (iy + j).to_f32() + lattice(ix + i, iy + j, iz + k, n, s + 1) - y
+                let dz: f32 = (iz + k).to_f32() + lattice(ix + i, iy + j, iz + k, n, s + 2) - z
+                best = lo(best, dx * dx + dy * dy + dz * dz)
+            }
+        }
+    }
+    1.0 - lo(1.0, sqrt(best))
+}
+
+/// A 64-cube of tiling noise with four channels: billows, wisps, and two smooth fields for waves.
+@export("gz_noise")
+@overflow(wrap)
+pub fn noise(mut out: [u8]) {
+    let k: u32 = 0
+    for z: i32 in 0..64 {
+        for y: i32 in 0..64 {
+            for x: i32 in 0..64 {
+                let u: f32 = x.to_f32() / 64.0
+                let v: f32 = y.to_f32() / 64.0
+                let w: f32 = z.to_f32() / 64.0
+                let b: f32 = billow(u * 4.0, v * 4.0, w * 4.0, 4, 1) * 0.55 + billow(u * 8.0, v * 8.0, w * 8.0, 8, 5) * 0.3 + value3(u * 16.0, v * 16.0, w * 16.0, 16, 9) * 0.15
+                let a: f32 = value3(u * 4.0, v * 4.0, w * 4.0, 4, 11) * 0.45 + value3(u * 8.0, v * 8.0, w * 8.0, 8, 12) * 0.3 + value3(u * 16.0, v * 16.0, w * 16.0, 16, 13) * 0.25
+                out[k] = (clamp(b * 0.75 + a * 0.55 - 0.08, 0.0, 1.0) * 255.0).to_u8()
+                out[k + 1] = (clamp(value3(u * 8.0, v * 8.0, w * 8.0, 8, 21) * 0.5 + value3(u * 16.0, v * 16.0, w * 16.0, 16, 22) * 0.3 + value3(u * 32.0, v * 32.0, w * 32.0, 32, 23) * 0.2, 0.0, 1.0) * 255.0).to_u8()
+                out[k + 2] = (value3(u * 8.0, v * 8.0, w * 8.0, 8, 31) * 255.0).to_u8()
+                out[k + 3] = 255
+                k += 4
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn vert(mut out: [f32], mut n: i32, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32, mat: i32, s: f32) {
+    let a: u32 = n.to_u32() * 8
+    out[a] = x
+    out[a + 1] = y
+    out[a + 2] = z
+    out[a + 3] = nx
+    out[a + 4] = ny
+    out[a + 5] = nz
+    out[a + 6] = mat.to_f32()
+    out[a + 7] = s
+    n += 1
+}
+
+/// One turned section between two radii.
+@overflow(wrap)
+fn turned(mut out: [f32], mut n: i32, y0: f32, r0: f32, y1: f32, r1: f32, mat: i32, s0: f32, s1: f32) {
+    let ny: f32 = r0 - r1
+    let nr: f32 = y1 - y0
+    let l: f32 = 1.0 / hi(0.00001, len2(ny, nr))
+    ny = ny * l
+    nr = nr * l
+    for i: i32 in 0..40 {
+        let a: f32 = i.to_f32() / 40.0 * TAU
+        let b: f32 = (i + 1).to_f32() / 40.0 * TAU
+        let ca: f32 = cos(a)
+        let sa: f32 = sin(a)
+        let cb: f32 = cos(b)
+        let sb: f32 = sin(b)
+        vert(mut out, mut n, ca * r0, y0, sa * r0, ca * nr, ny, sa * nr, mat, s0)
+        vert(mut out, mut n, cb * r0, y0, sb * r0, cb * nr, ny, sb * nr, mat, s0)
+        vert(mut out, mut n, ca * r1, y1, sa * r1, ca * nr, ny, sa * nr, mat, s1)
+        vert(mut out, mut n, cb * r0, y0, sb * r0, cb * nr, ny, sb * nr, mat, s0)
+        vert(mut out, mut n, cb * r1, y1, sb * r1, cb * nr, ny, sb * nr, mat, s1)
+        vert(mut out, mut n, ca * r1, y1, sa * r1, ca * nr, ny, sa * nr, mat, s1)
+    }
+}
+
+/// A flat plate from its four corners, given in a plane turned by `ang` round the axis, with a bevelled rim.
+@overflow(wrap)
+fn plate(mut out: [f32], mut n: i32, ang: f32, off: f32, half: f32, r0: f32, y0: f32, r1: f32, y1: f32, r2: f32, y2: f32, r3: f32, y3: f32, mat: i32) {
+    let ca: f32 = cos(ang)
+    let sa: f32 = sin(ang)
+    let cr: f32 = (r0 + r1 + r2 + r3) * 0.25
+    let cy: f32 = (y0 + y1 + y2 + y3) * 0.25
+    let rr: [f32; 4] = [r0, r1, r2, r3]
+    let yy: [f32; 4] = [y0, y1, y2, y3]
+    for side: i32 in 0..2 {
+        let g: f32 = if side == 0 { 1.0 } else { -1.0 }
+        for q: i32 in 0..6 {
+            let c: u32 = (match q { 0 => 0, 1 => 1, 2 => 2, 3 => 0, 4 => 2, _ => 3 })
+            // The faces are a little smaller than the rim, which makes the bevel.
+            let r: f32 = cr + (rr[c] - cr) * 0.95
+            let y: f32 = cy + (yy[c] - cy) * 0.97
+            let h: f32 = off + g * half
+            vert(mut out, mut n, ca * r - sa * h, y, sa * r + ca * h, 0.0 - sa * g, 0.0, ca * g, mat, 0.0)
+        }
+        for e: u32 in 0..4 {
+            let f: u32 = (e + 1) % 4
+            let er: f32 = yy[f] - yy[e]
+            let ey: f32 = rr[e] - rr[f]
+            let l: f32 = 0.7 / hi(0.0001, len2(er, ey))
+            // Point the rim outwards.
+            if (rr[e] - cr) * er + (yy[e] - cy) * ey < 0.0 { l = 0.0 - l }
+            for q: i32 in 0..6 {
+                let c: u32 = if q == 0 || q == 2 || q == 3 { e } else { f }
+                let inner: bool = q == 2 || q == 3 || q == 5
+                let r: f32 = if inner { cr + (rr[c] - cr) * 0.95 } else { rr[c] }
+                let y: f32 = if inner { cy + (yy[c] - cy) * 0.97 } else { yy[c] }
+                let h: f32 = off + (if inner { g * half } else { 0.0 })
+                let nr: f32 = er * l
+                vert(mut out, mut n, ca * r - sa * h, y, sa * r + ca * h, ca * nr - sa * g * 0.7, ey * l, sa * nr + ca * g * 0.7, mat, 0.0)
+            }
+        }
+    }
+}
+
+/// Outline of each weapon from the nose up: height, radius, surface, as shares of its length.
+fn outline(kind: i32) -> [f32; 36] {
+    match kind {
+        // A watermelon-sized warhead on its spigot.
+        0 => [0.0, 0.0, 3.0, 0.03, 0.09, 0.0, 0.12, 0.17, 0.0, 0.28, 0.205, 0.0, 0.45, 0.185, 1.0, 0.49, 0.178, 0.0, 0.64, 0.10, 0.0, 0.68, 0.09, 3.0, 0.98, 0.09, 0.0, 1.0, 0.06, 4.0, 1.0, 0.0, 4.0, 1.0, 0.0, 4.0],
+        // An artillery shell.
+        1 => [0.0, 0.0, 3.0, 0.015, 0.02, 3.0, 0.10, 0.045, 3.0, 0.12, 0.05, 0.0, 0.32, 0.092, 0.0, 0.52, 0.105, 0.0, 0.56, 0.105, 1.0, 0.88, 0.105, 3.0, 0.92, 0.112, 3.0, 0.94, 0.102, 0.0, 1.0, 0.09, 0.0, 1.0, 0.0, 4.0],
+        // Long drum with a blunt nose.
+        2 => [0.0, 0.0, 0.0, 0.012, 0.075, 0.0, 0.05, 0.108, 0.0, 0.10, 0.118, 0.0, 0.40, 0.118, 1.0, 0.42, 0.118, 0.0, 0.56, 0.118, 0.0, 0.64, 0.07, 0.0, 0.76, 0.055, 0.0, 0.96, 0.055, 4.0, 0.97, 0.0, 4.0, 0.97, 0.0, 4.0],
+        // The round one.
+        3 => [0.0, 0.0, 0.0, 0.02, 0.11, 0.0, 0.09, 0.185, 0.0, 0.20, 0.228, 1.0, 0.215, 0.231, 0.0, 0.34, 0.234, 1.0, 0.355, 0.233, 0.0, 0.50, 0.19, 0.0, 0.62, 0.13, 0.0, 0.70, 0.10, 0.0, 0.97, 0.09, 4.0, 0.97, 0.0, 4.0],
+        // A sharp re-entry cone.
+        4 => [0.0, 0.0, 3.0, 0.006, 0.012, 3.0, 0.07, 0.03, 0.0, 0.46, 0.115, 1.0, 0.475, 0.119, 0.0, 0.93, 0.205, 0.0, 0.95, 0.206, 3.0, 0.985, 0.19, 3.0, 0.99, 0.12, 4.0, 0.97, 0.0, 4.0, 0.97, 0.0, 4.0, 0.97, 0.0, 4.0],
+        // A slim modern bomb.
+        5 => [0.0, 0.0, 3.0, 0.02, 0.022, 0.0, 0.10, 0.045, 0.0, 0.20, 0.058, 0.0, 0.28, 0.0625, 1.0, 0.295, 0.0625, 0.0, 0.78, 0.0625, 0.0, 0.80, 0.0625, 1.0, 0.815, 0.0625, 0.0, 0.98, 0.047, 4.0, 1.0, 0.03, 4.0, 1.0, 0.0, 4.0],
+        // A test device: a plain steel tank with ring frames.
+        6 => [0.0, 0.0, 0.0, 0.01, 0.11, 0.0, 0.05, 0.142, 3.0, 0.07, 0.15, 3.0, 0.09, 0.142, 0.0, 0.48, 0.142, 3.0, 0.50, 0.15, 3.0, 0.52, 0.142, 0.0, 0.92, 0.142, 3.0, 0.95, 0.15, 0.0, 0.99, 0.11, 0.0, 1.0, 0.0, 0.0],
+        // The biggest ever made: a fat body and a long tail.
+        _ => [0.0, 0.0, 0.0, 0.015, 0.055, 0.0, 0.07, 0.105, 0.0, 0.16, 0.128, 0.0, 0.24, 0.132, 1.0, 0.255, 0.132, 0.0, 0.52, 0.132, 1.0, 0.535, 0.131, 0.0, 0.74, 0.10, 0.0, 0.97, 0.062, 3.0, 1.0, 0.05, 4.0, 1.0, 0.0, 4.0],
+    }
+}
+
+/// Build a weapon's hard-surface model. Returns its corner count; each corner is eight floats.
+@export("gz_weapon")
+@overflow(wrap)
+pub fn weapon_mesh(kind: i32, mut out: [f32]) -> i32 {
+    let n: i32 = 0
+    let l: f32 = weapon_len(kind)
+    let p: [f32; 36] = outline(kind)
+    for i: u32 in 0..11 {
+        let a: u32 = i * 3
+        if p[a] == p[a + 3] && p[a + 1] == p[a + 4] { continue }
+        turned(mut out, mut n, p[a] * l, p[a + 1] * l, p[a + 3] * l, p[a + 4] * l, p[a + 2].to_i32(), p[a], p[a + 3])
+    }
+    let fins: i32 = match kind { 1 | 4 | 6 => 0, 5 => 4, _ => 4 }
+    for i: i32 in 0..fins {
+        let a: f32 = (i.to_f32() + 0.5) / fins.to_f32() * TAU
+        match kind {
+            0 => { plate(mut out, mut n, a, 0.0, 0.006, 0.05, 0.60, 0.05, 0.79, 0.17, 0.80, 0.17, 0.70, 2) }
+            2 | 3 => {
+                // A box tail: four plates out to a square frame, with a cross brace.
+                let r: f32 = if kind == 2 { 0.115 * l } else { 0.225 * l }
+                let y0: f32 = if kind == 2 { 0.72 * l } else { 0.66 * l }
+                plate(mut out, mut n, a, 0.0, 0.012, 0.03 * l, y0, 0.03 * l, l, r * 1.35, l, r * 1.35, y0 + 0.08 * l, 2)
+                let b: f32 = i.to_f32() / 4.0 * TAU
+                frame_side(mut out, mut n, b, r * 0.96, r * 0.96, y0 + 0.08 * l, l)
+            }
+            5 => { plate(mut out, mut n, a, 0.0, 0.014, 0.04 * l, 0.80 * l, 0.03 * l, 0.985 * l, 0.135 * l, l, 0.135 * l, 0.90 * l, 2) }
+            _ => { plate(mut out, mut n, a, 0.0, 0.035, 0.06 * l, 0.74 * l, 0.05 * l, 0.985 * l, 0.165 * l, l, 0.165 * l, 0.84 * l, 2) }
+        }
+    }
+    if kind == 6 {
+        // Lugs along the tank.
+        for i: i32 in 0..12 {
+            let a: f32 = i.to_f32() / 12.0 * TAU
+            plate(mut out, mut n, a, 0.0, 0.05, 0.13 * l, 0.955 * l, 0.13 * l, 0.985 * l, 0.158 * l, 0.985 * l, 0.158 * l, 0.955 * l, 3)
+        }
+    }
+    n
+}
+
+/// One side of a box tail, facing outwards.
+@overflow(wrap)
+fn frame_side(mut out: [f32], mut n: i32, ang: f32, r: f32, half: f32, y0: f32, y1: f32) {
+    let ca: f32 = cos(ang)
+    let sa: f32 = sin(ang)
+    for side: i32 in 0..2 {
+        let g: f32 = if side == 0 { 1.0 } else { -1.0 }
+        let d: f32 = r + g * 0.01
+        for q: i32 in 0..6 {
+            let e: f32 = if q == 0 || q == 2 || q == 3 { 0.0 - half } else { half }
+            let y: f32 = if q == 0 || q == 1 || q == 4 { y0 } else { y1 }
+            vert(mut out, mut n, ca * d - sa * e, y, sa * d + ca * e, ca * g, 0.0, sa * g, 2, 0.0)
+        }
+    }
+}
+
+/// Fill a stereo pair with the score: slow minor chords from detuned saws, a low pulse and a far bell.
+/// The whole buffer is one loop of sixteen bars.
+@export("gz_music")
+@overflow(wrap)
+pub fn music(mut left: [f32], mut right: [f32], rate: f32) {
+    let n: u32 = left.len().to_u32()
+    let bar: f32 = n.to_f32() / 16.0
+    // Roots and thirds, in semitones from A1: Am, F, Dm, E and back.
+    let root: [f32; 8] = [0.0, 0.0, -4.0, -4.0, 5.0, 5.0, -5.0, -5.0]
+    let third: [f32; 8] = [3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 3.0]
+    let bell: [f32; 16] = [12.0, 99.0, 99.0, 19.0, 99.0, 15.0, 99.0, 99.0, 17.0, 99.0, 99.0, 12.0, 99.0, 11.0, 99.0, 99.0]
+    let ph: [f32; 10] = [0.0, 0.13, 0.27, 0.41, 0.55, 0.69, 0.83, 0.07, 0.21, 0.35]
+    let la: f32 = 0.0
+    let lb: f32 = 0.0
+    let ra: f32 = 0.0
+    let rb: f32 = 0.0
+    let nz: f32 = 0.0
+    let fq: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let bp: f32 = 0.0
+    let bf: f32 = 0.0
+    let was: i32 = -1
+    for i: u32 in 0..n {
+        let b: f32 = i.to_f32() / bar
+        let k: i32 = b.to_i32()
+        let c: u32 = (k / 2).to_u32() & 7
+        let x: f32 = b * 0.5 - (k / 2).to_f32()
+        if k != was {
+            was = k
+            let f: f32 = 55.0 * pow(2.0, root[c] / 12.0)
+            let t: f32 = f * pow(2.0, third[c] / 12.0)
+            let v: f32 = f * 1.49831
+            fq = [f * 0.5, f, f * 1.004, v * 0.998, v * 1.003, t * 2.0, t * 2.007, f * 2.003, f * 1.996, v * 2.002]
+            let e: f32 = bell[k.to_u32() & 15]
+            bf = if e < 90.0 { 220.0 * pow(2.0, e / 12.0) } else { 0.0 }
+            bp = 0.0
+        }
+        let sl: f32 = 0.0
+        let sr: f32 = 0.0
+        for q: u32 in 0..10 {
+            ph[q] = ph[q] + fq[q] / rate
+            if ph[q] >= 1.0 { ph[q] = ph[q] - 1.0 }
+            // A softened saw.
+            let w: f32 = ph[q] * 2.0 - 1.0
+            let y: f32 = w * (1.0 - w * w) * 1.6
+            if q % 2 == 0 { sl += y * 0.8; sr += y * 0.35 } else { sr += y * 0.8; sl += y * 0.35 }
+        }
+        // Each chord swells and fades, with the filter opening in the middle.
+        let env: f32 = smooth(0.0, 0.22, x) * smooth(1.0, 0.72, x)
+        let cut: f32 = 0.016 + 0.05 * env * (0.6 + 0.4 * sin(b * 1.7))
+        la += (sl * env - la) * cut
+        lb += (la - lb) * cut * 1.5
+        ra += (sr * env - ra) * cut
+        rb += (ra - rb) * cut * 1.5
+        // Low pulse, twice a bar.
+        let z: f32 = b * 2.0 - std.f32.floor(b * 2.0)
+        let thump: f32 = sin(TAU * (46.0 * z * bar / rate * 0.5 + 5.0 * (1.0 - exp(0.0 - z * 14.0)))) * exp(0.0 - z * 7.0) * 0.34
+        let r: f32 = rnd(i.to_i32(), 1, 77) * 2.0 - 1.0
+        nz += (r - nz) * 0.02
+        let air: f32 = nz * (0.20 + 0.14 * sin(TAU * b / 4.0))
+        bp += bf / rate
+        let since: f32 = b - k.to_f32()
+        let ring: f32 = if bf > 0.0 { (sin(TAU * bp) + 0.4 * sin(TAU * bp * 2.76) * exp(0.0 - since * 5.0)) * exp(0.0 - since * 2.6) * smooth(0.0, 0.004, since) * smooth(1.0, 0.9, since) * 0.055 } else { 0.0 }
+        // Echo from one and a half beats ago, crossed over.
+        let d: u32 = (bar * 0.375).to_u32()
+        let el: f32 = if i > d { right[i - d] * 0.32 } else { 0.0 }
+        let er: f32 = if i > d { left[i - d] * 0.32 } else { 0.0 }
+        left[i] = lb * 0.34 + thump + air + ring + el
+        right[i] = rb * 0.34 + thump - air * 0.6 + ring * 0.7 + er
+    }
+}

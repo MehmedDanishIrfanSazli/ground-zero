@@ -1,0 +1,191 @@
+namespace groundzero
+
+/// A worldwide war: one 475 kiloton warhead for each of the largest cities, in three waves.
+/// Each strike has 12 numbers: latitude, longitude, launch time, flight time, launch point and target
+/// as directions from the Earth's centre, deaths, spare.
+pub const WARHEADS: i32 = 420
+const EACH: u32 = 12
+const BITS: i32 = 22
+
+/// Choose the targets and their launch points. Returns how many strikes there are.
+@export("gz_war")
+@overflow(wrap)
+pub fn war(mut s: State, land: [u8], cities: [f32], mut plan: [f32]) -> i32 {
+    if s.mode != 0 { return 0 }
+    let n: i32 = 0
+    for i: u32 in 0..cities.len().to_u32() / 3 {
+        if n >= WARHEADS { break }
+        let la: f64 = cities[i * 3].to_f64() * RAD
+        let lon: f64 = cities[i * 3 + 1].to_f64() * RAD
+        let (tx, ty, tz) = dir(la, lon)
+        let free: bool = true
+        for j: u32 in 0..n.to_u32() {
+            // Neighbouring cities share one strike, so nobody is counted twice.
+            let k: u32 = j * EACH
+            let dx: f32 = plan[k + 7] - tx
+            let dy: f32 = plan[k + 8] - ty
+            let dz: f32 = plan[k + 9] - tz
+            if dx * dx + dy * dy + dz * dz < 0.00006 { free = false; break }
+        }
+        if !free { continue }
+        let e: u32 = n.to_u32() * EACH
+        plan[e] = cities[i * 3]
+        plan[e + 1] = cities[i * 3 + 1]
+        let w: f32 = rnd(n, 1, 501)
+        let v: f32 = rnd(n, 2, 501)
+        plan[e + 2] = if w < 0.12 { 1.0 + v * 4.0 } else { if w < 0.48 { 8.0 + v * 7.0 } else { 15.0 + v * 12.0 } }
+        plan[e + 7] = tx
+        plan[e + 8] = ty
+        plan[e + 9] = tz
+        plan[e + 10] = -1.0
+        let q: State = s
+        q.lat = la
+        q.lon = lon
+        axes(mut q)
+        // Missiles leave in salvos from shared places at sea.
+        for k: i32 in 0..30 {
+            let a: f32 = rnd(n / 6, k, 502) * TAU
+            let d: f32 = 3200000.0 + rnd(n / 6, k, 503) * 5200000.0
+            let (ola, olo) = to_geo(q, cos(a) * d, sin(a) * d)
+            let (ox, oy, oz) = dir(ola, olo)
+            plan[e + 3] = 5.0 + d / 2600000.0
+            plan[e + 4] = ox
+            plan[e + 5] = oy
+            plan[e + 6] = oz
+            if land_at(land, ola, olo) < -4.0 { break }
+        }
+        n += 1
+    }
+    s.near = 0
+    s.mode = 5
+    s.yaw = 0.0
+    s.volley = 0.0
+    s.rate = 1.0
+    s.t = -100.0
+    s.idle = 1
+    s.shot = 0
+    s.pinned = 0
+    s.you = 0
+    s.bodies = 0
+    s.inst = 0
+    s.tx = 0.0
+    s.ty = 0.0
+    s.tz = 0.0
+    s.lat = 0.45
+    axes(mut s)
+    s.dist = 13500000.0
+    s.want = 13500000.0
+    s.cutn += 1
+    n
+}
+
+/// Smoke from the burning cities, 0 to 1. It keeps thickening long after the last strike.
+fn soot(s: State) -> f32 { smooth(16.0, 72.0, s.volley) }
+
+/// Add up the deaths of strikes that have landed since the last call, a few at a time.
+/// `out` holds deaths, injuries, strikes landed so far.
+@export("gz_war_toll")
+@overflow(wrap)
+pub fn war_toll(s: State, land: [u8], cities: [f32], ids: [u8], mut locs: [f32], strikes: [f32], mut plan: [f32], n: i32, mut work: [f32], mut out: [f32]) {
+    let budget: i32 = 4
+    let hits: f32 = 0.0
+    for i: i32 in 0..n {
+        let e: u32 = i.to_u32() * EACH
+        if s.volley < plan[e + 2] + plan[e + 3] { continue }
+        hits += 1.0
+        if plan[e + 10] >= 0.0 || budget == 0 { continue }
+        budget -= 1
+        let q: State = s
+        q.town = 0.0
+        q.weapon = 4
+        q.surface = 0
+        q.blat = plan[e].to_f64() * RAD
+        q.blon = plan[e + 1].to_f64() * RAD
+        report(q, land, cities, ids, mut locs, strikes, 0, mut work)
+        plan[e + 10] = work[0]
+        out[0] += work[0]
+        out[1] += work[1]
+    }
+    out[2] = hits
+}
+
+/// Draw the war: missile trails into `links`, bursts into `decals`. Returns trails and bursts in `made`.
+@export("gz_war_draw")
+@overflow(wrap)
+pub fn war_draw(s: State, plan: [f32], n: i32, mut u: [f32], mut links: [f32], mut decals: [f32], mut made: [f32]) {
+    let c: u32 = 0
+    let d: u32 = 0
+    u[189] = soot(s)
+    for i: i32 in 0..n {
+        let e: u32 = i.to_u32() * EACH
+        let f: f32 = (s.volley - plan[e + 2]) / plan[e + 3]
+        if f <= 0.0 { continue }
+        let bx: f32 = plan[e + 7]
+        let by: f32 = plan[e + 8]
+        let bz: f32 = plan[e + 9]
+        if f >= 1.0 {
+            let nx: f32 = bx * s.ex + by * s.ey + bz * s.ez
+            let ny: f32 = bx * s.ux + by * s.uy + bz * s.uz
+            let nz: f32 = bx * s.sx + by * s.sy + bz * s.sz
+            let up: f32 = R + 14000.0
+            let x: f32 = nx * up - s.cx
+            let y: f32 = ny * up - R - s.cy
+            let z: f32 = nz * up - s.cz
+            if nx * x + ny * y + nz * z < 0.0 && d * 8 + 8 <= decals.len().to_u32() {
+                let o: u32 = d * 8
+                decals[o] = x
+                decals[o + 1] = y
+                decals[o + 2] = z
+                decals[o + 3] = 95000.0 + 60000.0 * rnd(i, 4, 504)
+                decals[o + 4] = nx
+                decals[o + 5] = ny
+                decals[o + 6] = nz
+                decals[o + 7] = s.volley - plan[e + 2] - plan[e + 3]
+                d += 1
+            }
+        }
+        if f > 1.6 { continue }
+        let ax: f32 = plan[e + 4]
+        let ay: f32 = plan[e + 5]
+        let az: f32 = plan[e + 6]
+        let w: f32 = std.f32.acos(clamp(ax * bx + ay * by + az * bz, -1.0, 1.0))
+        let k: f32 = 1.0 / hi(0.001, sin(w))
+        let lx: f32 = 0.0
+        let ly: f32 = 0.0
+        let lz: f32 = 0.0
+        let la: f32 = 0.0
+        for j: i32 in 0..BITS + 1 {
+            let g: f32 = f - (BITS - j).to_f32() / BITS.to_f32() * 0.5
+            let h: f32 = clamp(g, 0.0, 1.0)
+            let p: f32 = sin((1.0 - h) * w) * k
+            let r: f32 = sin(h * w) * k
+            let up: f32 = R + 1100000.0 * 4.0 * h * (1.0 - h) + 9000.0
+            let gx: f32 = (ax * p + bx * r) * up
+            let gy: f32 = (ay * p + by * r) * up
+            let gz: f32 = (az * p + bz * r) * up
+            let x: f32 = gx * s.ex + gy * s.ey + gz * s.ez - s.cx
+            let y: f32 = gx * s.ux + gy * s.uy + gz * s.uz - R - s.cy
+            let z: f32 = gx * s.sx + gy * s.sy + gz * s.sz - s.cz
+            let a: f32 = j.to_f32() / BITS.to_f32()
+            a = a * a * 0.7 * (if g > 1.0 || g < 0.0 { 0.0 } else { 1.0 })
+            if j > 0 && (a > 0.0 || la > 0.0) && c * 8 + 8 <= links.len().to_u32() {
+                let o: u32 = c * 8
+                links[o] = lx
+                links[o + 1] = ly
+                links[o + 2] = lz
+                links[o + 3] = la
+                links[o + 4] = x
+                links[o + 5] = y
+                links[o + 6] = z
+                links[o + 7] = a
+                c += 1
+            }
+            lx = x
+            ly = y
+            lz = z
+            la = a
+        }
+    }
+    made[0] = c.to_f32()
+    made[1] = d.to_f32()
+}

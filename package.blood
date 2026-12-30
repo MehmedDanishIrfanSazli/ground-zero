@@ -1,0 +1,9 @@
+/// Groundzero: a 3D nuclear effects simulator. Freestanding WebAssembly, no host imports.
+Package {
+    name: "groundzero"
+    version: "0.1.0"
+    src: "."
+    entry: "groundzero.root"
+    caps: []
+    ffi: Ffi { symbols: ["gz_*"] }
+}

@@ -1,0 +1,362 @@
+namespace groundzero
+
+/// Landmarks as lists of boxes, so they fall apart like every other building.
+/// `marks` starts with 8 numbers for each: latitude, longitude, first box, box count, clear radius,
+/// then the local place x, z and whether it is close enough to build. Boxes of 7 numbers follow.
+pub const MARKS: i32 = 18
+const BOX: i32 = 7
+const FIRST: i32 = 160
+
+@overflow(wrap)
+fn box(mut m: [f32], mut n: i32, x: f32, y: f32, z: f32, w: f32, d: f32, h: f32, style: i32) {
+    let a: u32 = (FIRST + n * BOX).to_u32()
+    m[a] = x
+    m[a + 1] = y
+    m[a + 2] = z
+    m[a + 3] = w
+    m[a + 4] = d
+    m[a + 5] = h
+    m[a + 6] = style.to_f32()
+    n += 1
+}
+
+/// Three crossed boxes read as a round shaft.
+@overflow(wrap)
+fn round(mut m: [f32], mut n: i32, x: f32, y: f32, z: f32, r: f32, h: f32, style: i32) {
+    box(mut m, mut n, x, y, z, r, r * 0.41, h, style)
+    box(mut m, mut n, x, y, z, r * 0.41, r, h, style)
+    box(mut m, mut n, x, y, z, r * 0.73, r * 0.73, h * 0.998, style)
+}
+
+/// A dome built from shrinking rings.
+@overflow(wrap)
+fn dome(mut m: [f32], mut n: i32, x: f32, y: f32, z: f32, r: f32, h: f32, style: i32) {
+    for i: i32 in 0..7 {
+        let a: f32 = (i.to_f32() + 0.5) / 7.0
+        round(mut m, mut n, x, y + h * i.to_f32() / 7.0, z, r * sqrt(1.0 - a * a) * (1.0 + 0.10 * sin(a * 3.1)), h / 7.0, style)
+    }
+}
+
+/// Four legs that lean together into one mast, as on the Eiffel Tower.
+@overflow(wrap)
+fn pylon(mut m: [f32], mut n: i32, foot: f32, join: f32, top: f32, style: i32) {
+    for i: i32 in 0..26 {
+        let y: f32 = top * i.to_f32() / 26.0
+        let step: f32 = top / 26.0
+        let half: f32 = foot * exp(0.0 - y / (top * 0.30)) + 2.6
+        if y < join {
+            let leg: f32 = mix(foot * 0.21, foot * 0.13, y / join)
+            for k: i32 in 0..4 {
+                box(mut m, mut n, (if k % 2 == 0 { leg - half } else { half - leg }), y, (if k < 2 { leg - half } else { half - leg }), leg, leg, step + 0.5, style)
+            }
+        } else { box(mut m, mut n, 0.0, y, 0.0, half, half, step + 0.5, style) }
+    }
+}
+
+/// A shaft that narrows in even steps.
+@overflow(wrap)
+fn taper(mut m: [f32], mut n: i32, x: f32, y: f32, z: f32, a: f32, b: f32, h: f32, steps: i32, style: i32) {
+    for i: i32 in 0..steps {
+        let w: f32 = mix(a, b, i.to_f32() / hi(1.0, (steps - 1).to_f32()))
+        box(mut m, mut n, x, y + h * i.to_f32() / steps.to_f32(), z, w, w, h / steps.to_f32() + 0.1, style)
+    }
+}
+
+fn where_is(i: i32) -> (f32, f32, f32) {
+    match i {
+        0 => (3.15785, 101.71165, 125.0)
+        1 => (3.14139, 101.70048, 95.0)
+        2 => (3.15282, 101.70386, 80.0)
+        3 => (48.85837, 2.29448, 135.0)
+        4 => (40.74844, -73.98566, 90.0)
+        5 => (40.71300, -74.01317, 85.0)
+        6 => (40.68925, -74.04450, 90.0)
+        7 => (25.19720, 55.27437, 130.0)
+        8 => (51.50073, -0.12463, 175.0)
+        9 => (29.97923, 31.13420, 420.0)
+        10 => (25.03398, 121.56454, 90.0)
+        11 => (35.65858, 139.74543, 110.0)
+        12 => (43.64257, -79.38706, 90.0)
+        13 => (27.17502, 78.04216, 150.0)
+        14 => (38.88948, -77.03524, 170.0)
+        15 => (41.89021, 12.49223, 150.0)
+        16 => (47.62051, -122.34928, 80.0)
+        _ => (31.23350, 121.50130, 95.0)
+    }
+}
+
+/// Build the whole list once.
+@export("gz_landmarks")
+@overflow(wrap)
+pub fn landmarks(mut m: [f32]) -> i32 {
+    let n: i32 = 0
+    for i: i32 in 0..MARKS {
+        let o: u32 = i.to_u32() * 8
+        let (la, lon, clear) = where_is(i)
+        let was: i32 = n
+        m[o] = la
+        m[o + 1] = lon
+        m[o + 2] = n.to_f32()
+        m[o + 4] = clear
+        match i {
+            0 => {
+                // Petronas Towers
+                for k: i32 in 0..2 {
+                    let x: f32 = if k == 0 { -41.0 } else { 41.0 }
+                    round(mut m, mut n, x, 0.0, 0.0, 26.0, 24.0, 13)
+                    round(mut m, mut n, x, 24.0, 0.0, 23.0, 256.0, 13)
+                    round(mut m, mut n, x, 280.0, 0.0, 21.0, 42.0, 13)
+                    round(mut m, mut n, x, 322.0, 0.0, 18.0, 30.0, 13)
+                    round(mut m, mut n, x, 352.0, 0.0, 14.0, 22.0, 13)
+                    round(mut m, mut n, x, 374.0, 0.0, 9.5, 14.0, 13)
+                    round(mut m, mut n, x, 388.0, 0.0, 5.0, 10.0, 13)
+                    box(mut m, mut n, x, 398.0, 0.0, 2.2, 2.2, 54.0, 15)
+                    round(mut m, mut n, x, 0.0, 34.0, 13.0, 180.0, 13)
+                }
+                box(mut m, mut n, 0.0, 170.0, 0.0, 19.0, 2.6, 9.0, 13)
+                box(mut m, mut n, 0.0, 0.0, 0.0, 70.0, 48.0, 18.0, 10)
+            }
+            1 => {
+                // Merdeka 118
+                box(mut m, mut n, 0.0, 0.0, 0.0, 52.0, 52.0, 26.0, 10)
+                taper(mut m, mut n, 0.0, 26.0, 0.0, 33.0, 20.0, 470.0, 12, 3)
+                taper(mut m, mut n, 6.0, 26.0, 6.0, 30.0, 14.0, 440.0, 9, 3)
+                taper(mut m, mut n, 0.0, 496.0, 0.0, 14.0, 7.0, 36.0, 3, 3)
+                box(mut m, mut n, 0.0, 532.0, 0.0, 5.0, 5.0, 147.0, 15)
+            }
+            2 => {
+                // Kuala Lumpur Tower
+                round(mut m, mut n, 0.0, 0.0, 0.0, 20.0, 12.0, 12)
+                for k: i32 in 0..6 { round(mut m, mut n, 0.0, 12.0 + k.to_f32() * 42.0, 0.0, 9.5 - k.to_f32() * 0.7, 42.0, 12) }
+                round(mut m, mut n, 0.0, 264.0, 0.0, 13.0, 8.0, 12)
+                round(mut m, mut n, 0.0, 272.0, 0.0, 20.0, 18.0, 3)
+                round(mut m, mut n, 0.0, 290.0, 0.0, 14.0, 9.0, 12)
+                box(mut m, mut n, 0.0, 299.0, 0.0, 4.5, 4.5, 36.0, 12)
+                box(mut m, mut n, 0.0, 335.0, 0.0, 2.6, 2.6, 86.0, 15)
+            }
+            3 => {
+                // Eiffel Tower
+                pylon(mut m, mut n, 60.0, 116.0, 284.0, 11)
+                box(mut m, mut n, 0.0, 57.0, 0.0, 36.0, 36.0, 5.0, 11)
+                box(mut m, mut n, 0.0, 115.0, 0.0, 21.0, 21.0, 5.0, 11)
+                box(mut m, mut n, 0.0, 276.0, 0.0, 9.0, 9.0, 9.0, 11)
+                box(mut m, mut n, 0.0, 285.0, 0.0, 3.0, 3.0, 45.0, 15)
+            }
+            4 => {
+                // Empire State Building
+                box(mut m, mut n, 0.0, 0.0, 0.0, 64.0, 28.0, 25.0, 2)
+                box(mut m, mut n, 0.0, 25.0, 0.0, 47.0, 25.0, 75.0, 2)
+                box(mut m, mut n, 0.0, 100.0, 0.0, 34.0, 21.0, 220.0, 2)
+                box(mut m, mut n, 0.0, 100.0, 0.0, 27.0, 24.0, 190.0, 2)
+                box(mut m, mut n, 0.0, 320.0, 0.0, 21.0, 15.0, 20.0, 2)
+                round(mut m, mut n, 0.0, 340.0, 0.0, 8.0, 34.0, 13)
+                round(mut m, mut n, 0.0, 374.0, 0.0, 5.0, 8.0, 13)
+                box(mut m, mut n, 0.0, 382.0, 0.0, 2.6, 2.6, 61.0, 15)
+            }
+            5 => {
+                // One World Trade Center
+                box(mut m, mut n, 0.0, 0.0, 0.0, 31.0, 31.0, 57.0, 13)
+                taper(mut m, mut n, 0.0, 57.0, 0.0, 31.0, 22.0, 360.0, 14, 3)
+                round(mut m, mut n, 0.0, 417.0, 0.0, 17.0, 7.0, 13)
+                box(mut m, mut n, 0.0, 424.0, 0.0, 3.0, 3.0, 117.0, 15)
+            }
+            6 => {
+                // Statue of Liberty
+                box(mut m, mut n, 0.0, 0.0, 0.0, 34.0, 34.0, 9.0, 12)
+                taper(mut m, mut n, 0.0, 9.0, 0.0, 14.0, 9.0, 38.0, 6, 12)
+                taper(mut m, mut n, 0.0, 47.0, 0.0, 6.0, 3.6, 27.0, 7, 17)
+                box(mut m, mut n, 0.0, 74.0, 0.0, 2.0, 2.0, 6.0, 17)
+                box(mut m, mut n, 0.0, 79.0, 0.0, 3.4, 0.7, 2.2, 17)
+                taper(mut m, mut n, 4.4, 70.0, 0.0, 1.3, 0.9, 19.0, 4, 17)
+                box(mut m, mut n, 4.4, 89.0, 0.0, 1.8, 1.8, 1.0, 17)
+                box(mut m, mut n, 4.4, 90.0, 0.0, 1.3, 1.3, 3.4, 18)
+                box(mut m, mut n, -4.0, 62.0, -2.0, 1.4, 2.4, 6.0, 17)
+            }
+            7 => {
+                // Burj Khalifa: three wings that step back in turn
+                for k: i32 in 0..24 {
+                    let y: f32 = k.to_f32() * 25.0
+                    let a: f32 = 58.0 - ((k + 2) / 3).to_f32() * 6.3
+                    let b: f32 = 58.0 - ((k + 1) / 3).to_f32() * 6.3
+                    let c: f32 = 58.0 - (k / 3).to_f32() * 6.3
+                    if a > 3.0 { box(mut m, mut n, a * 0.5, y, 0.0, a * 0.5, 9.5, 25.2, 13) }
+                    if b > 3.0 { box(mut m, mut n, 0.0 - b * 0.42, y, 0.0 - b * 0.36, b * 0.36, 9.5, 25.2, 13) }
+                    if c > 3.0 { box(mut m, mut n, 0.0 - c * 0.42, y, c * 0.36, 9.5, c * 0.36, 25.2, 13) }
+                    box(mut m, mut n, 0.0, y, 0.0, 14.0, 14.0, 25.2, 13)
+                }
+                round(mut m, mut n, 0.0, 600.0, 0.0, 9.0, 40.0, 13)
+                round(mut m, mut n, 0.0, 640.0, 0.0, 5.5, 50.0, 13)
+                box(mut m, mut n, 0.0, 690.0, 0.0, 3.4, 3.4, 138.0, 15)
+            }
+            8 => {
+                // Elizabeth Tower, which holds Big Ben, and the Houses of Parliament
+                box(mut m, mut n, 0.0, 0.0, 0.0, 6.0, 6.0, 55.0, 16)
+                box(mut m, mut n, 0.0, 55.0, 0.0, 7.0, 7.0, 13.0, 19)
+                box(mut m, mut n, 0.0, 68.0, 0.0, 5.6, 5.6, 9.0, 16)
+                box(mut m, mut n, 0.0, 77.0, 0.0, 6.6, 6.6, 19.0, 15)
+                box(mut m, mut n, 12.0, 0.0, 130.0, 24.0, 120.0, 24.0, 16)
+                for k: i32 in 0..12 {
+                    box(mut m, mut n, -13.0, 24.0, 20.0 + k.to_f32() * 20.0, 1.4, 1.4, 11.0, 15)
+                    box(mut m, mut n, 37.0, 24.0, 20.0 + k.to_f32() * 20.0, 1.4, 1.4, 11.0, 15)
+                }
+                box(mut m, mut n, 12.0, 24.0, 130.0, 9.0, 9.0, 34.0, 16)
+                box(mut m, mut n, 12.0, 58.0, 130.0, 9.0, 9.0, 33.0, 15)
+                box(mut m, mut n, 6.0, 0.0, 262.0, 11.5, 11.5, 84.0, 16)
+                for k: i32 in 0..4 { box(mut m, mut n, 6.0 + (if k % 2 == 0 { -10.0 } else { 10.0 }), 84.0, 262.0 + (if k < 2 { -10.0 } else { 10.0 }), 1.8, 1.8, 14.0, 15) }
+            }
+            9 => {
+                // The three pyramids of Giza
+                for k: i32 in 0..3 {
+                    let x: f32 = match k { 0 => 0.0, 1 => -330.0, _ => -560.0 }
+                    let z: f32 = match k { 0 => 0.0, 1 => 350.0, _ => 740.0 }
+                    let w: f32 = match k { 0 => 115.0, 1 => 107.0, _ => 52.0 }
+                    let h: f32 = match k { 0 => 139.0, 1 => 136.0, _ => 61.0 }
+                    let steps: i32 = if k == 2 { 14 } else { 26 }
+                    for j: i32 in 0..steps {
+                        let a: f32 = j.to_f32() / steps.to_f32()
+                        box(mut m, mut n, x, h * a, z, w * (1.0 - a), w * (1.0 - a), h / steps.to_f32(), 20)
+                    }
+                }
+            }
+            10 => {
+                // Taipei 101
+                taper(mut m, mut n, 0.0, 0.0, 0.0, 31.0, 23.0, 110.0, 6, 3)
+                for k: i32 in 0..8 {
+                    let y: f32 = 110.0 + k.to_f32() * 34.0
+                    box(mut m, mut n, 0.0, y, 0.0, 20.5, 20.5, 12.0, 3)
+                    box(mut m, mut n, 0.0, y + 12.0, 0.0, 22.5, 22.5, 12.0, 3)
+                    box(mut m, mut n, 0.0, y + 24.0, 0.0, 24.5, 24.5, 10.0, 3)
+                }
+                taper(mut m, mut n, 0.0, 382.0, 0.0, 15.0, 8.0, 66.0, 5, 3)
+                box(mut m, mut n, 0.0, 448.0, 0.0, 3.0, 3.0, 60.0, 15)
+            }
+            11 => {
+                // Tokyo Tower
+                pylon(mut m, mut n, 44.0, 120.0, 250.0, 14)
+                box(mut m, mut n, 0.0, 145.0, 0.0, 15.0, 15.0, 12.0, 12)
+                box(mut m, mut n, 0.0, 247.0, 0.0, 6.0, 6.0, 8.0, 12)
+                box(mut m, mut n, 0.0, 255.0, 0.0, 3.0, 3.0, 78.0, 14)
+            }
+            12 => {
+                // CN Tower
+                for k: i32 in 0..9 {
+                    let w: f32 = 27.0 - k.to_f32() * 2.3
+                    box(mut m, mut n, 0.0, k.to_f32() * 37.0, 0.0, w, 4.4, 37.2, 12)
+                    box(mut m, mut n, 0.0, k.to_f32() * 37.0, 0.0, 4.4, w, 37.2, 12)
+                }
+                round(mut m, mut n, 0.0, 333.0, 0.0, 16.0, 7.0, 12)
+                round(mut m, mut n, 0.0, 340.0, 0.0, 22.0, 12.0, 3)
+                round(mut m, mut n, 0.0, 352.0, 0.0, 15.0, 8.0, 12)
+                round(mut m, mut n, 0.0, 360.0, 0.0, 5.0, 87.0, 12)
+                round(mut m, mut n, 0.0, 447.0, 0.0, 8.0, 8.0, 12)
+                box(mut m, mut n, 0.0, 455.0, 0.0, 3.4, 3.4, 98.0, 15)
+            }
+            13 => {
+                // Taj Mahal
+                box(mut m, mut n, 0.0, 0.0, 0.0, 47.0, 47.0, 7.0, 12)
+                box(mut m, mut n, 0.0, 7.0, 0.0, 28.0, 20.0, 22.0, 21)
+                box(mut m, mut n, 0.0, 7.0, 0.0, 20.0, 28.0, 22.0, 21)
+                box(mut m, mut n, 0.0, 7.0, 0.0, 9.0, 29.5, 26.0, 21)
+                box(mut m, mut n, 0.0, 7.0, 0.0, 29.5, 9.0, 26.0, 21)
+                round(mut m, mut n, 0.0, 29.0, 0.0, 11.0, 9.0, 21)
+                dome(mut m, mut n, 0.0, 38.0, 0.0, 12.6, 24.0, 21)
+                box(mut m, mut n, 0.0, 61.0, 0.0, 0.8, 0.8, 10.0, 15)
+                for k: i32 in 0..4 {
+                    let x: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+                    let z: f32 = if k < 2 { -1.0 } else { 1.0 }
+                    round(mut m, mut n, x * 16.0, 29.0, z * 16.0, 4.0, 5.0, 21)
+                    dome(mut m, mut n, x * 16.0, 34.0, z * 16.0, 4.6, 6.5, 21)
+                    round(mut m, mut n, x * 44.0, 7.0, z * 44.0, 2.6, 36.0, 21)
+                    dome(mut m, mut n, x * 44.0, 43.0, z * 44.0, 2.8, 5.0, 21)
+                }
+            }
+            14 => {
+                // Washington Monument
+                taper(mut m, mut n, 0.0, 0.0, 0.0, 8.4, 5.3, 152.0, 16, 21)
+                box(mut m, mut n, 0.0, 152.0, 0.0, 5.3, 5.3, 17.0, 22)
+            }
+            15 => {
+                // Colosseum
+                for k: i32 in 0..44 {
+                    let t: f32 = k.to_f32() / 44.0 * TAU
+                    let h: f32 = if k > 6 && k < 26 { 48.0 } else { 27.0 }
+                    box(mut m, mut n, 88.0 * cos(t), 0.0, 72.0 * sin(t), 7.0, 7.0, h, 23)
+                    box(mut m, mut n, 74.0 * cos(t), 0.0, 58.0 * sin(t), 7.0, 7.0, 20.0, 20)
+                    box(mut m, mut n, 61.0 * cos(t), 0.0, 45.0 * sin(t), 6.0, 6.0, 11.0, 20)
+                }
+            }
+            16 => {
+                // Space Needle
+                for k: i32 in 0..8 {
+                    let y: f32 = k.to_f32() * 19.0
+                    let w: f32 = 5.0 + 11.0 * pow(abs(k.to_f32() - 5.0) / 5.0, 1.6)
+                    box(mut m, mut n, w, y, 0.0, 1.6, 3.0, 19.2, 21)
+                    box(mut m, mut n, 0.0 - w, y, 0.0, 1.6, 3.0, 19.2, 21)
+                    box(mut m, mut n, 0.0, y, w, 3.0, 1.6, 19.2, 21)
+                    box(mut m, mut n, 0.0, y, 0.0, 2.6, 2.6, 19.2, 13)
+                }
+                round(mut m, mut n, 0.0, 150.0, 0.0, 14.0, 4.0, 21)
+                round(mut m, mut n, 0.0, 154.0, 0.0, 21.0, 4.0, 21)
+                round(mut m, mut n, 0.0, 158.0, 0.0, 14.0, 5.0, 3)
+                round(mut m, mut n, 0.0, 163.0, 0.0, 8.0, 3.0, 21)
+                box(mut m, mut n, 0.0, 166.0, 0.0, 1.4, 1.4, 18.0, 15)
+            }
+            _ => {
+                // Shanghai Tower
+                for k: i32 in 0..16 {
+                    let f: f32 = k.to_f32() / 15.0
+                    let w: f32 = mix(41.0, 23.0, f)
+                    round(mut m, mut n, 5.0 * cos(f * 4.0), k.to_f32() * 38.0, 5.0 * sin(f * 4.0), w, 38.2, 3)
+                }
+                round(mut m, mut n, 0.0, 608.0, 0.0, 17.0, 24.0, 3)
+            }
+        }
+        m[o + 3] = (n - was).to_f32()
+    }
+    n
+}
+
+/// Work out where each landmark lies in the local frame.
+@overflow(wrap)
+pub fn place_marks(s: State, mut m: [f32]) {
+    for i: u32 in 0..MARKS.to_u32() {
+        let o: u32 = i * 8
+        let (x, z) = to_arc(s, m[o].to_f64() * RAD, m[o + 1].to_f64() * RAD)
+        m[o + 5] = x
+        m[o + 6] = z
+        m[o + 7] = if s.near == 1 && len2(x, z) < 34000.0 { 1.0 } else { 0.0 }
+    }
+}
+
+/// Whether a landmark's grounds cover a point.
+@overflow(wrap)
+pub fn grounds(m: [f32], x: f32, z: f32, gap: f32) -> bool {
+    for i: u32 in 0..MARKS.to_u32() {
+        let o: u32 = i * 8
+        if m[o + 7] < 0.5 { continue }
+        let dx: f32 = x - m[o + 5]
+        let dz: f32 = z - m[o + 6]
+        // The other two pyramids and the long palace reach past their centre.
+        if i == 9 && len2(dx + 330.0, dz - 350.0) < 560.0 { return true }
+        if i == 8 && abs(dx - 8.0) < 85.0 && dz > -80.0 && dz < 330.0 { return true }
+        if len2(dx, dz) < m[o + 4] * 0.72 + gap { return true }
+    }
+    false
+}
+
+/// Screen place of each landmark's top: x, y, whether it shows, and its distance.
+@export("gz_marks")
+@overflow(wrap)
+pub fn mark_labels(s: State, m: [f32], mut out: [f32]) {
+    for i: u32 in 0..MARKS.to_u32() {
+        let o: u32 = i * 8
+        let k: u32 = i * 4
+        out[k + 2] = 0.0
+        if m[o + 7] < 0.5 || s.near == 0 || s.dist > 30000.0 { continue }
+        let (x, y, v) = project(s, m[o + 5], m[o + 6])
+        out[k] = x
+        out[k + 1] = y
+        out[k + 2] = v
+        out[k + 3] = len2(m[o + 5] - s.cx, m[o + 6] - s.cz)
+    }
+}

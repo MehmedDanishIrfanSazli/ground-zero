@@ -1,0 +1,190 @@
+namespace groundzero
+
+/// Cells along each side of the rubble height map, and the size of one in metres.
+pub const HEAP: i32 = 256
+const HCELL: f32 = 4.0
+pub const PARTS: i32 = 3200
+const G: f32 = 9.81
+
+/// Add one particle: kind 0 dust, 1 spark, 2 smoke, 3 fire, 4 trail.
+@overflow(wrap)
+pub fn puff(mut s: State, mut parts: [f32], x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, size: f32, life: f32, kind: i32) {
+    // Reuse the oldest slot once the pool is full.
+    let i: i32 = s.parts % PARTS
+    s.parts += 1
+    if s.parts >= PARTS * 2 { s.parts = PARTS }
+    let a: u32 = i.to_u32() * 12
+    parts[a] = x
+    parts[a + 1] = y
+    parts[a + 2] = z
+    parts[a + 3] = size
+    parts[a + 4] = vx
+    parts[a + 5] = vy
+    parts[a + 6] = vz
+    parts[a + 7] = kind.to_f32()
+    parts[a + 8] = life
+    parts[a + 9] = life
+    parts[a + 10] = roll(mut s.rng)
+    parts[a + 11] = 0.0
+}
+
+/// Move every loose piece: the shock knocks it free, then it falls, bounces, tumbles and piles up.
+@overflow(wrap)
+pub fn collapse(mut s: State, still: [f32], mut live: [f32], mut mind: [f32], mut heap: [f32], mut parts: [f32], dt: f32) {
+    for b: u32 in 0..s.bodies.to_u32() {
+        let m: u32 = b * 8
+        let l: u32 = b * 12
+        let state: f32 = mind[m + 3]
+        if state >= 2.0 {
+            live[l + 8] = 0.0
+            live[l + 9] = 0.0
+            live[l + 10] = 0.0
+            continue
+        }
+        if s.t < mind[m + 4] { continue }
+        let x: f32 = live[l]
+        let y: f32 = live[l + 1]
+        let z: f32 = live[l + 2]
+        let hx: f32 = still[m]
+        let hy: f32 = still[m + 1]
+        let hz: f32 = still[m + 2]
+        let bulk: f32 = hx * hy * hz * 8.0
+        let small: f32 = lo(hx, lo(hy, hz))
+        if state < 0.5 {
+            // Knocked loose. Light things fly; heavy ones lean and drop.
+            mind[m + 3] = 1.0
+            let dx: f32 = x - s.gx
+            let dz: f32 = z - s.gz
+            let d: f32 = len2(dx, dz) + 0.1
+            let harm: f32 = lo(mind[m + 6], 6.0)
+            let kick: f32 = harm * 26.0 / (1.6 + small) * (0.45 + roll(mut s.rng) * 0.9)
+            live[l + 8] = dx / d * kick + (roll(mut s.rng) - 0.5) * kick * 0.7
+            live[l + 9] = (roll(mut s.rng) - 0.25) * kick * 0.45
+            live[l + 10] = dz / d * kick + (roll(mut s.rng) - 0.5) * kick * 0.7
+            let spin: f32 = kick / (2.0 + small) * 0.55
+            mind[m] = (roll(mut s.rng) - 0.5) * spin + dz / d * spin
+            mind[m + 1] = (roll(mut s.rng) - 0.5) * spin
+            mind[m + 2] = (roll(mut s.rng) - 0.5) * spin - dx / d * spin
+            live[l + 3] = 1.0
+            if bulk > 25.0 && roll(mut s.rng) < 0.13 {
+                puff(mut s, mut parts, x, y, z, live[l + 8] * 0.5, 2.0, live[l + 10] * 0.5, small * 2.2 + 2.0, 3.0 + roll(mut s.rng) * 4.0, 0)
+            }
+            continue
+        }
+        let vx: f32 = live[l + 8]
+        let vy: f32 = live[l + 9] - G * dt
+        let vz: f32 = live[l + 10]
+        let nx: f32 = x + vx * dt
+        let ny: f32 = y + vy * dt
+        let nz: f32 = z + vz * dt
+        // The pile below, if this spot is on the height map.
+        let ix: i32 = cell((nx - s.siteX) / HCELL) + HEAP / 2
+        let iz: i32 = cell((nz - s.siteZ) / HCELL) + HEAP / 2
+        let on: bool = ix >= 0 && iz >= 0 && ix < HEAP && iz < HEAP
+        let at: u32 = if on { (iz * HEAP + ix).to_u32() } else { 0 }
+        let wet: bool = river_at(s, nx, nz) < 108.0
+        let floor: f32 = if wet { -30.0 } else { if on { heap[at] } else { 0.0 } }
+        let rest: f32 = floor + small * 0.8 + 0.1
+        if ny < rest {
+            if vy < -9.0 && roll(mut s.rng) < 0.09 {
+                puff(mut s, mut parts, nx, floor + 1.0, nz, vx * 0.3 + (roll(mut s.rng) - 0.5) * 8.0, 1.5, vz * 0.3 + (roll(mut s.rng) - 0.5) * 8.0, small * 2.0 + 3.0, 4.0 + roll(mut s.rng) * 5.0, 0)
+            }
+            ny = hi(rest, y - 0.4)
+            vy = 0.0 - vy * 0.22
+            vx = vx * 0.62
+            vz = vz * 0.62
+            for q: u32 in 0..3 { mind[m + q] = mind[m + q] * 0.55 }
+            mind[m + 5] += 1.0
+            if mind[m + 5] > 5.0 && vx * vx + vy * vy + vz * vz < 3.0 {
+                mind[m + 3] = 2.0
+                vx = 0.0
+                vy = 0.0
+                vz = 0.0
+                // Its volume, half of it air, raises the pile.
+                if on { heap[at] = lo(heap[at] + bulk / (HCELL * HCELL) * 0.32, 14.0) }
+            }
+        }
+        if ny < -25.0 { mind[m + 3] = 2.0 }
+        live[l] = nx
+        live[l + 1] = ny
+        live[l + 2] = nz
+        live[l + 8] = vx
+        live[l + 9] = vy
+        live[l + 10] = vz
+        // Turn the piece by its spin.
+        let wx: f32 = mind[m] * dt * 0.5
+        let wy: f32 = mind[m + 1] * dt * 0.5
+        let wz: f32 = mind[m + 2] * dt * 0.5
+        let qx: f32 = live[l + 4]
+        let qy: f32 = live[l + 5]
+        let qz: f32 = live[l + 6]
+        let qw: f32 = live[l + 7]
+        let ax: f32 = qx + wx * qw + wy * qz - wz * qy
+        let ay: f32 = qy + wy * qw + wz * qx - wx * qz
+        let az: f32 = qz + wz * qw + wx * qy - wy * qx
+        let aw: f32 = qw - wx * qx - wy * qy - wz * qz
+        let k: f32 = 1.0 / sqrt(ax * ax + ay * ay + az * az + aw * aw)
+        live[l + 4] = ax * k
+        live[l + 5] = ay * k
+        live[l + 6] = az * k
+        live[l + 7] = aw * k
+    }
+}
+
+/// Move the particles and feed the fires, the dust front and the embers.
+@overflow(wrap)
+pub fn particles(mut s: State, mut parts: [f32], dt: f32) {
+    let used: i32 = if s.parts < PARTS { s.parts } else { PARTS }
+    for i: u32 in 0..used.to_u32() {
+        let a: u32 = i * 12
+        if parts[a + 8] <= 0.0 { continue }
+        parts[a + 8] -= dt
+        let kind: f32 = parts[a + 7]
+        let drag: f32 = 1.0 - lo(1.0, dt * (if kind == 1.0 { 0.5 } else { 1.1 }))
+        parts[a + 4] = parts[a + 4] * drag + (if kind == 2.0 { 2.5 * dt } else { 0.0 })
+        parts[a + 6] = parts[a + 6] * drag
+        if kind == 1.0 {
+            parts[a + 5] = parts[a + 5] * drag - 3.0 * dt
+        } else {
+            parts[a + 5] = parts[a + 5] * drag + (if kind >= 2.0 { 7.0 } else { 0.5 }) * dt
+            parts[a + 3] += dt * (if kind == 0.0 { 3.2 } else { if kind == 2.0 { 4.2 } else { -0.4 } })
+        }
+        for q: u32 in 0..3 { parts[a + q] += parts[a + 4 + q] * dt }
+        if parts[a + 1] < 0.5 { parts[a + 1] = 0.5; parts[a + 5] = abs(parts[a + 5]) * 0.3 }
+    }
+    if s.mode != 2 || s.near == 0 { return }
+    let site: f32 = len2(s.siteX - s.gx, s.siteZ - s.gz)
+    let r: f32 = front(s, s.t)
+    // Dust riding on the shock front as it crosses the street the camera watches.
+    if r > site - 700.0 && r < site + 500.0 && r > s.rfire {
+        let base: f32 = std.f32.atan2(s.siteZ - s.gz, s.siteX - s.gx)
+        for _i: i32 in 0..14 {
+            let a: f32 = base + (roll(mut s.rng) - 0.5) * lo(1.6, 900.0 / r)
+            let x: f32 = s.gx + cos(a) * r
+            let z: f32 = s.gz + sin(a) * r
+            puff(mut s, mut parts, x, 2.0 + roll(mut s.rng) * 5.0, z, cos(a) * 38.0, 2.0 + roll(mut s.rng) * 5.0, sin(a) * 38.0, 7.0 + roll(mut s.rng) * 8.0, 2.5 + roll(mut s.rng) * 3.5, 0)
+        }
+    }
+    // Embers in the hot wind.
+    if s.t > 1.0 && s.t < 16.0 {
+        for _i: i32 in 0..3 {
+            let x: f32 = s.siteX + (roll(mut s.rng) - 0.5) * 300.0
+            let z: f32 = s.siteZ + (roll(mut s.rng) - 0.5) * 300.0
+            puff(mut s, mut parts, x, 2.0 + roll(mut s.rng) * 60.0, z, (roll(mut s.rng) - 0.3) * 24.0, 4.0 + roll(mut s.rng) * 14.0, (roll(mut s.rng) - 0.5) * 24.0, 0.28, 1.5 + roll(mut s.rng) * 2.5, 1)
+        }
+    }
+    // Fires that keep burning where the heat was enough to light them.
+    if r > site && site < s.rburn * 1.1 && s.t < 90.0 {
+        for _i: i32 in 0..2 {
+            let k: i32 = (roll(mut s.rng) * 26.0).to_i32()
+            let x: f32 = s.siteX + (rnd(k, 1, 91) - 0.5) * 760.0
+            let z: f32 = s.siteZ + (rnd(k, 2, 91) - 0.5) * 760.0
+            if river_at(s, x, z) < 120.0 { continue }
+            if roll(mut s.rng) < 0.45 {
+                puff(mut s, mut parts, x + roll(mut s.rng) * 9.0, 5.0, z + roll(mut s.rng) * 9.0, 0.6, 3.0, 0.0, 3.5 + roll(mut s.rng) * 3.0, 0.9 + roll(mut s.rng) * 0.7, 3)
+            } else {
+                puff(mut s, mut parts, x + roll(mut s.rng) * 9.0, 11.0, z + roll(mut s.rng) * 9.0, 1.5, 5.0, 0.5, 6.0, 8.0 + roll(mut s.rng) * 6.0, 2)
+            }
+        }
+    }
+}

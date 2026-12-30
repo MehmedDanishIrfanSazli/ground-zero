@@ -1,0 +1,191 @@
+namespace groundzero
+
+/// Several weapons at once, seen from space. Each strike has 16 numbers: latitude, longitude, weapon,
+/// time of impact, launch point and target as directions from the Earth's centre, deaths, injuries,
+/// country, drawn size, burst height setting, spare.
+pub const STRIKE: u32 = 16
+pub const MOST: i32 = 12
+const FLIGHT: f32 = 7.5
+const LINKS: i32 = 44
+
+/// Direction from the Earth's centre in planet coordinates.
+@overflow(wrap)
+pub fn dir(lat: f64, lon: f64) -> (f32, f32, f32) {
+    let c: f64 = std.f64.cos(lat)
+    ((c * std.f64.cos(lon)).to_f32(), std.f64.sin(lat).to_f32(), (c * std.f64.sin(lon)).to_f32())
+}
+
+/// Add a target under a point of the screen. Returns how many there are.
+@export("gz_aim")
+@overflow(wrap)
+pub fn aim_at(mut s: State, land: [u8], mut strikes: [f32], n: i32, u: f32, v: f32) -> i32 {
+    if n >= MOST || s.mode != 0 { return n }
+    s.idle = 1
+    let (hit, x, z) = pick(s, u, v)
+    if !hit { return n }
+    let (la, lon) = to_geo(s, x, z)
+    let e: u32 = n.to_u32() * STRIKE
+    strikes[e] = (la / RAD).to_f32()
+    strikes[e + 1] = (lon / RAD).to_f32()
+    strikes[e + 2] = s.weapon.to_f32()
+    strikes[e + 3] = FLIGHT + n.to_f32() * 0.55
+    let (tx, ty, tz) = dir(la, lon)
+    strikes[e + 7] = tx
+    strikes[e + 8] = ty
+    strikes[e + 9] = tz
+    strikes[e + 14] = if s.surface > 1 { 0.0 } else { s.surface.to_f32() }
+    // The missile comes from somewhere at sea, a few thousand kilometres off.
+    let q: State = s
+    q.lat = la
+    q.lon = lon
+    axes(mut q)
+    for k: i32 in 0..40 {
+        let a: f32 = rnd((la * 5000.0).to_i32(), (lon * 5000.0).to_i32(), 300 + k) * TAU
+        let d: f32 = 4200000.0 + rnd(k, n, 77) * 2600000.0
+        let (ola, olo) = to_geo(q, cos(a) * d, sin(a) * d)
+        let (ox, oy, oz) = dir(ola, olo)
+        strikes[e + 4] = ox
+        strikes[e + 5] = oy
+        strikes[e + 6] = oz
+        if land_at(land, ola, olo) < -4.0 { break }
+    }
+    n + 1
+}
+
+/// Start the strike and pull the camera back until every target fits.
+@export("gz_volley")
+@overflow(wrap)
+pub fn volley(mut s: State, strikes: [f32], n: i32) {
+    if n == 0 || s.mode != 0 { return }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    for i: u32 in 0..n.to_u32() {
+        x += strikes[i * STRIKE + 7]
+        y += strikes[i * STRIKE + 8]
+        z += strikes[i * STRIKE + 9]
+    }
+    let l: f32 = sqrt(x * x + y * y + z * z) + 0.0001
+    s.near = 0
+    s.lat = std.f32.asin(clamp(y / l, -0.98, 0.98)).to_f64()
+    s.lon = std.f32.atan2(z, x).to_f64()
+    axes(mut s)
+    s.tx = 0.0
+    s.tz = 0.0
+    s.ty = 0.0
+    s.idle = 1
+    s.shot = 0
+    s.pinned = 0
+    s.dist = hi(s.dist, 9000000.0)
+    s.want = 12500000.0
+    s.bodies = 0
+    s.inst = 0
+    s.mode = 4
+    s.yaw = 0.0
+    s.volley = 0.0
+    s.t = -100.0
+    s.cutn += 1
+}
+
+/// Deaths and injuries of every strike in turn, each counting only the people the earlier ones left.
+@export("gz_total")
+@overflow(wrap)
+pub fn total(s: State, land: [u8], cities: [f32], ids: [u8], mut locs: [f32], mut strikes: [f32], n: i32, mut out: [f32]) {
+    let dead: f32 = 0.0
+    let hurt: f32 = 0.0
+    for i: i32 in 0..n {
+        let e: u32 = i.to_u32() * STRIKE
+        let q: State = s
+        q.town = 0.0
+        q.weapon = strikes[e + 2].to_i32()
+        q.surface = strikes[e + 14].to_i32()
+        q.blat = strikes[e].to_f64() * RAD
+        q.blon = strikes[e + 1].to_f64() * RAD
+        report(q, land, cities, ids, mut locs, strikes, i, mut out)
+        strikes[e + 10] = out[0]
+        strikes[e + 11] = out[1]
+        strikes[e + 12] = out[16]
+        dead += out[0]
+        hurt += out[1]
+    }
+    out[0] = dead
+    out[1] = hurt
+}
+
+/// Draw the arcs as short links and hand the bursts to the ground shader. Returns the number of links.
+/// Each link is two ends: place relative to the eye, and brightness.
+@export("gz_arcs")
+@overflow(wrap)
+pub fn arcs(s: State, strikes: [f32], n: i32, mut u: [f32], mut links: [f32], mut pins: [f32]) -> i32 {
+    let made: i32 = 0
+    u[189] = 0.0
+    u[188] = if s.mode == 4 { n.to_f32() } else { 0.0 }
+    for i: i32 in 0..n {
+        let e: u32 = i.to_u32() * STRIKE
+        let (px, pz) = to_arc(s, strikes[e].to_f64() * RAD, strikes[e + 1].to_f64() * RAD)
+        let (sx, sy, sv) = project(s, px, pz)
+        let o: u32 = i.to_u32() * 4
+        pins[o] = sx
+        pins[o + 1] = sy
+        pins[o + 2] = sv
+        pins[o + 3] = s.volley - strikes[e + 3]
+        let q: State = s
+        q.weapon = strikes[e + 2].to_i32()
+        q.surface = strikes[e + 14].to_i32()
+        ranges(mut q)
+        let b: u32 = 192 + o
+        u[b] = strikes[e + 7]
+        u[b + 1] = strikes[e + 8]
+        u[b + 2] = strikes[e + 9]
+        u[b + 3] = s.volley - strikes[e + 3]
+        // True ranges are too small to see from here, so small bursts are drawn larger.
+        u[240 + i.to_u32()] = hi(hi(q.r1, q.rburn), s.dist * (0.013 + 0.0019 * ln(q.kt + 1.0)))
+        if s.mode != 4 { continue }
+        let f: f32 = (s.volley - strikes[e + 3] + FLIGHT) / FLIGHT
+        if f <= 0.0 || f > 1.6 { continue }
+        let ax: f32 = strikes[e + 4]
+        let ay: f32 = strikes[e + 5]
+        let az: f32 = strikes[e + 6]
+        let bx: f32 = strikes[e + 7]
+        let by: f32 = strikes[e + 8]
+        let bz: f32 = strikes[e + 9]
+        let w: f32 = std.f32.acos(clamp(ax * bx + ay * by + az * bz, -1.0, 1.0))
+        let k: f32 = 1.0 / hi(0.001, sin(w))
+        let lx: f32 = 0.0
+        let ly: f32 = 0.0
+        let lz: f32 = 0.0
+        let la: f32 = 0.0
+        for j: i32 in 0..LINKS + 1 {
+            let g: f32 = f - (LINKS - j).to_f32() / LINKS.to_f32() * 0.55
+            let h: f32 = clamp(g, 0.0, 1.0)
+            let p: f32 = sin((1.0 - h) * w) * k
+            let r: f32 = sin(h * w) * k
+            let up: f32 = R + 1250000.0 * 4.0 * h * (1.0 - h) + 9000.0
+            let gx: f32 = (ax * p + bx * r) * up
+            let gy: f32 = (ay * p + by * r) * up
+            let gz: f32 = (az * p + bz * r) * up
+            let x: f32 = gx * s.ex + gy * s.ey + gz * s.ez - s.cx
+            let y: f32 = gx * s.ux + gy * s.uy + gz * s.uz - R - s.cy
+            let z: f32 = gx * s.sx + gy * s.sy + gz * s.sz - s.cz
+            let a: f32 = j.to_f32() / LINKS.to_f32()
+            a = a * a * (if g > 1.0 || g < 0.0 { 0.0 } else { 1.0 })
+            if j > 0 && (a > 0.0 || la > 0.0) {
+                let c: u32 = made.to_u32() * 8
+                links[c] = lx
+                links[c + 1] = ly
+                links[c + 2] = lz
+                links[c + 3] = la
+                links[c + 4] = x
+                links[c + 5] = y
+                links[c + 6] = z
+                links[c + 7] = a
+                made += 1
+            }
+            lx = x
+            ly = y
+            lz = z
+            la = a
+        }
+    }
+    made
+}
